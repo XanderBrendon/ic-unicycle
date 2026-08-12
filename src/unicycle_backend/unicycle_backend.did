@@ -248,6 +248,7 @@ type TimerSchedule =
  record {
    cycleCheckIntervalSeconds: nat;
    lastCycleCheckAt: opt nat;
+   maxConsecutiveTopUpFailures: nat;
  };
 type SwapAttempt =
  record {
@@ -696,6 +697,7 @@ type CanisterHistory =
  record {
    canisterId: principal;
    config: CanisterConfig;
+   consecutiveFailures: nat;
    readings: vec CycleReading;
    topUps: vec TopUp;
  };

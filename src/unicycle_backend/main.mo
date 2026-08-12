@@ -3151,7 +3151,11 @@ persistent actor class Unicycle(
   // whole fleet in one firing), so it takes no caller and needs no SNS twin;
   // the client estimates the next check as lastCycleCheckAt + interval.
   public query func getTimerSchedule() : async TimerSchedule {
-    { lastCycleCheckAt; cycleCheckIntervalSeconds = settings.cycleCheckIntervalSeconds };
+    {
+      lastCycleCheckAt;
+      cycleCheckIntervalSeconds = settings.cycleCheckIntervalSeconds;
+      maxConsecutiveTopUpFailures = tunable(MAX_CONSECUTIVE_TOPUP_FAILURES);
+    };
   };
 
   public query func getDepositAccount(owner : Principal) : async ICRC2.Account {
@@ -3304,6 +3308,7 @@ persistent actor class Unicycle(
               config = cfg;
               readings = readingsFor(canisterId);
               topUps = topUpsFor(caller, canisterId);
+              consecutiveFailures = streakFor(caller, canisterId);
             };
           };
         };
@@ -3329,6 +3334,7 @@ persistent actor class Unicycle(
               config = cfg;
               readings = readingsFor(id);
               topUps = topUpsFor(owner, id);
+              consecutiveFailures = streakFor(owner, id);
             }
           }
         ).toArray();
@@ -4451,6 +4457,7 @@ persistent actor class Unicycle(
               config = cfg;
               readings = readingsFor(canisterId);
               topUps = topUpsFor(root, canisterId);
+              consecutiveFailures = streakFor(root, canisterId);
             };
           };
         };

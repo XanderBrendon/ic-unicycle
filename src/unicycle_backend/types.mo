@@ -403,12 +403,17 @@ module {
     rebateApplied : Nat;   // loyalty rebate credit netted off the gross fee (US18)
   };
 
-  // Detail-view shape; future additive fields per US13.
+  // Detail-view shape; future additive fields per US13. Built fresh in queries
+  // and never persisted, so additive fields here need no migration.
   public type CanisterHistory = {
     canisterId : Principal;
     config : CanisterConfig;
     readings : [CycleReading];
     topUps : [TopUp];
+    // Consecutive unsuccessful servicing attempts; 0 when healthy. Reaching
+    // `maxConsecutiveTopUpFailures` auto-suspends the entry, so a non-zero
+    // value here is what explains a suspension the user did not set.
+    consecutiveFailures : Nat;
   };
 
   // Validator reply. Capitalized tags so SNS governance can decode it as Rust
@@ -606,6 +611,11 @@ module {
   public type TimerSchedule = {
     lastCycleCheckAt : ?Nat;          // ns of the last completed sweep; null until first firing
     cycleCheckIntervalSeconds : Nat;
+    // Consecutive failures that auto-suspend a canister; 0 = disabled. Lives
+    // here because it is denominated in sweeps and this is already the
+    // owner-facing view of sweep policy — it gives the UI the denominator for
+    // `CanisterHistory.consecutiveFailures` with no extra request.
+    maxConsecutiveTopUpFailures : Nat;
   };
 
   public type AdminMetrics = {
