@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import type { Identity } from '@icp-sdk/core/agent';
 import type { Principal } from '@icp-sdk/core/principal';
 import { Icon } from '../ui/icons';
-import { BurnPerDay, Empty, NextTopUp, Panel, StatusBadge, TC } from '../ui/primitives';
+import { BurnPerDay, Empty, FailureChip, NextTopUp, Panel, StatusBadge, TC } from '../ui/primitives';
 import { AreaChart, FuelBar, MiniBars, Sparkline } from '../ui/charts';
 import {
   fmtAgo,
@@ -354,12 +354,14 @@ function FleetTable({
   sort,
   onSort,
   snsNames,
+  maxConsecutiveFailures,
 }: {
   fleet: FleetCanister[];
   onOpen: (id: Principal) => void;
   sort: SortState;
   onSort: (k: SortKey) => void;
   snsNames?: Record<string, string | undefined>;
+  maxConsecutiveFailures: number;
 }) {
   const now = useNow();
   const Th = ({ k, children, num, w }: { k?: SortKey; children?: ReactNode; num?: boolean; w?: number }) => {
@@ -440,6 +442,7 @@ function FleetTable({
                       {snsNames?.[c.snsRoot.toText()] ?? fmtPid(c.snsRoot.toText(), 4, 3)}
                     </span>
                   )}
+                  <FailureChip count={c.consecutiveFailures} max={maxConsecutiveFailures} />
                 </span>
                 <span className="mono faint" style={{ fontSize: 10.5 }}>
                   {fmtPid(c.idText, 7, 4)}
@@ -494,6 +497,7 @@ function FleetTable({
                     {snsNames?.[c.snsRoot.toText()] ?? fmtPid(c.snsRoot.toText(), 4, 3)}
                   </span>
                 )}
+                <FailureChip count={c.consecutiveFailures} max={maxConsecutiveFailures} />
               </span>
               <span className="mono faint fc-id ellipsis">{fmtPid(c.idText, 8, 5)}</span>
             </div>
@@ -722,7 +726,7 @@ export function FleetDashboard({ fleet, onOpen, onAdd, onAddSns, onGroupEdit, sc
   onAdd?: () => void; // omitted on the read-only SNS view
   onAddSns?: () => void;
   onGroupEdit?: () => void;
-  schedule: { nextCheckMs: number | null; refresh: () => void } | null; // null hides the next-check indicator
+  schedule: { nextCheckMs: number | null; refresh: () => void; maxConsecutiveFailures: number } | null; // null hides the next-check indicator
   snsNames?: Record<string, string | undefined>;
 }) {
   const now = useNow();
@@ -854,7 +858,7 @@ export function FleetDashboard({ fleet, onOpen, onAdd, onAddSns, onGroupEdit, sc
                 : 'No canisters match this filter.'}
           </Empty>
         ) : (
-          <FleetTable fleet={rows} onOpen={onOpen} sort={sort} onSort={onSort} snsNames={snsNames} />
+          <FleetTable fleet={rows} onOpen={onOpen} sort={sort} onSort={onSort} snsNames={snsNames} maxConsecutiveFailures={schedule?.maxConsecutiveFailures ?? 0} />
         )}
       </Panel>
       <Panel

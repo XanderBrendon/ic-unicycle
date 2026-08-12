@@ -10,7 +10,7 @@ import { createUnicycleBackendActor } from '../auth/actor';
 import { useCanisterHistory } from '../canisters/useCanisterHistory';
 import { EditCanisterModal } from '../canisters/CanisterModals';
 import { Icon } from '../ui/icons';
-import { Panel, KV, Seg, StatusBadge, Empty, Modal, ErrorText, TC, BurnPerDay, NextTopUp } from '../ui/primitives';
+import { Panel, KV, Seg, StatusBadge, Empty, Modal, ErrorText, TC, BurnPerDay, NextTopUp, FailureChip } from '../ui/primitives';
 import { HealthGauge, GAUGE_STYLE } from '../ui/charts';
 import {
   canisterBurnPerDayCycles,
@@ -431,6 +431,10 @@ export function CanisterDetail({ identity, canisterId, actingAs, readOnly = fals
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span className="h1">{label}</span>
               <StatusBadge status={status} />
+              <FailureChip
+                count={Number(data.consecutiveFailures)}
+                max={schedule.maxConsecutiveFailures}
+              />
             </div>
             <div className="mono faint" style={{ fontSize: 12, marginTop: 2, display: 'flex', alignItems: 'center', gap: 6 }}>
               {idText}

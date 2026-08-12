@@ -48,6 +48,7 @@ export interface FleetCanister {
   readings: CycleReading[]; // ascending by recordedAt
   series: number[]; // ok readings (last 30 days) as TC numbers, ascending (for the 30d sparkline)
   topUps: TopUp[];
+  consecutiveFailures: number; // consecutive failed servicing attempts; 0 when healthy
   lastReadingMs: number | null;
 }
 
@@ -126,6 +127,7 @@ function buildCanister(
     .slice()
     .sort((a, b) => (a.recordedAt < b.recordedAt ? -1 : a.recordedAt > b.recordedAt ? 1 : 0));
   const topUps = history?.topUps ?? [];
+  const consecutiveFailures = Number(history?.consecutiveFailures ?? 0n);
   const suspended = config.suspendedUntil !== undefined;
   const cur = latestCur(readings);
   const burnPerDayCycles = canisterBurnPerDayCycles(readings, nowMs);
@@ -165,6 +167,7 @@ function buildCanister(
     readings,
     series,
     topUps,
+    consecutiveFailures,
     lastReadingMs,
   };
 }

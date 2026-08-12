@@ -179,6 +179,40 @@ export function StatusBadge({ status, dot = true }: { status: Status; dot?: bool
   );
 }
 
+// Consecutive failed servicing attempts. Deliberately separate from
+// `StatusBadge`: `healthStatus()` is derived from cycle balance alone and knows
+// nothing about top-ups. Rendered while suspended too — a 5/5 chip beside a
+// Suspended badge is what explains a suspension the user did not set.
+export function FailureChip({ count, max }: { count: number; max: number }) {
+  if (count <= 0) return null;
+  const label = max > 0 ? `${count}/${max} failed` : `${count} failed`;
+  return (
+    <span
+      title={
+        max > 0
+          ? `${count} consecutive failed checks — auto-suspends at ${max}`
+          : `${count} consecutive failed checks`
+      }
+      style={{
+        fontSize: 9.5,
+        fontWeight: 600,
+        padding: '1px 6px',
+        borderRadius: 5,
+        border: '1px solid var(--crit)',
+        color: 'var(--crit)',
+        whiteSpace: 'nowrap',
+        flex: 'none',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 3,
+      }}
+    >
+      <Icon name="x" size={9} />
+      {label}
+    </span>
+  );
+}
+
 export function IdTag({
   id,
   name,

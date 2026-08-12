@@ -13,12 +13,14 @@ export interface TimerSchedule {
   lastCheckMs: number | null; // last completed sweep, or null until the first firing
   nextCheckMs: number | null; // estimated next sweep (lastCheckMs + interval), or null
   intervalMs: number;
+  maxConsecutiveFailures: number; // failures that auto-suspend a canister; 0 = disabled
   refresh: () => void;
 }
 
 export function useTimerSchedule(identity: Identity | null): TimerSchedule {
   const [lastCheckMs, setLastCheckMs] = useState<number | null>(null);
   const [intervalMs, setIntervalMs] = useState(0);
+  const [maxConsecutiveFailures, setMaxConsecutiveFailures] = useState(0);
   const [tick, setTick] = useState(0);
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
@@ -27,6 +29,7 @@ export function useTimerSchedule(identity: Identity | null): TimerSchedule {
     if (!identity) {
       setLastCheckMs(null);
       setIntervalMs(0);
+      setMaxConsecutiveFailures(0);
       return;
     }
     let cancelled = false;
@@ -36,12 +39,16 @@ export function useTimerSchedule(identity: Identity | null): TimerSchedule {
         if (cancelled) return;
         setLastCheckMs(s.lastCycleCheckAt === undefined ? null : nsToMs(s.lastCycleCheckAt));
         setIntervalMs(Number(s.cycleCheckIntervalSeconds) * 1000);
+        setMaxConsecutiveFailures(Number(s.maxConsecutiveTopUpFailures));
       })
       .catch(() => {
         // A missing schedule just hides the indicator — not worth surfacing.
         if (cancelled) return;
         setLastCheckMs(null);
         setIntervalMs(0);
+        // 0 is the backend's own "disabled" value, so the failure chip simply
+        // drops its denominator rather than inventing a threshold.
+        setMaxConsecutiveFailures(0);
       });
     return () => {
       cancelled = true;
@@ -49,5 +56,5 @@ export function useTimerSchedule(identity: Identity | null): TimerSchedule {
   }, [identity, tick]);
 
   const nextCheckMs = lastCheckMs !== null && intervalMs > 0 ? lastCheckMs + intervalMs : null;
-  return { lastCheckMs, nextCheckMs, intervalMs, refresh };
+  return { lastCheckMs, nextCheckMs, intervalMs, maxConsecutiveFailures, refresh };
 }
