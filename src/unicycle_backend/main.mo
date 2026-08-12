@@ -29,6 +29,7 @@ import Tokens "lib/Tokens";
 import Errors "lib/Errors";
 import Settings "lib/Settings";
 import Tracking "lib/Tracking";
+import FailureStreak "lib/FailureStreak";
 import ReadRoute "lib/ReadRoute";
 import Loyalty "lib/Loyalty";
 import SwapMath "lib/SwapMath";
@@ -493,6 +494,14 @@ persistent actor class Unicycle(
   // `removeTrackedEntry`.
   let topUpHistory : Map.Map<Principal, Map.Map<Principal, [TopUp]>> = Map.empty();
 
+  // Consecutive unsuccessful servicing attempts: owner → canister → count.
+  // Its own top-level map rather than a field on CanisterConfig, which lives
+  // inside `tracked` — an invariant position where even an additive `?Nat`
+  // traps at install (M0170). New top-level state needs no migration, the same
+  // reasoning `readSource` above was declared under. Cleanup on removal lives
+  // in `removeTrackedEntry`, alongside `topUpHistory`'s.
+  let failureStreak : Map.Map<Principal, Map.Map<Principal, Nat>> = Map.empty();
+
   // (owner, canisterId) pairs with a withdraw in flight. Transient — resets
   // to empty on upgrade; acceptable because any in-flight `await` is dropped
   // on upgrade anyway. Nested Map<Principal, Set<Principal>> avoids the need
@@ -706,6 +715,13 @@ persistent actor class Unicycle(
   transient let SETTLE_POLL_ATTEMPTS : Tunables.Spec =
     { key = "settlePollAttempts"; defaultValue = 5; min = 1; max = 50 };
 
+  // Consecutive failed servicing attempts before a tracked canister is
+  // auto-suspended. At the 4-hour default sweep interval, 5 is ~20 hours of
+  // uninterrupted failure. `min = 0` is the kill switch: 0 disables
+  // auto-suspension entirely without a redeploy.
+  transient let MAX_CONSECUTIVE_TOPUP_FAILURES : Tunables.Spec =
+    { key = "maxConsecutiveTopUpFailures"; defaultValue = 5; min = 0; max = 100 };
+
   // Every runtime-settable tunable, for `adminListTunables` / `adminSetTunable`.
   // `transient` like `snsFunctionSpecs`: a compile-time registry that must
   // re-evaluate from source on every upgrade. Declared here because it forward-
@@ -727,6 +743,7 @@ persistent actor class Unicycle(
     MAX_LOG_ENTRIES,
     MAX_METRICS_SNAPSHOTS,
     SETTLE_POLL_ATTEMPTS,
+    MAX_CONSECUTIVE_TOPUP_FAILURES,
   ];
 
   // owner → newest-first balance events (owner = person or SNS root).
@@ -845,6 +862,11 @@ persistent actor class Unicycle(
         log(#warn, #topUp, "top-up " # canisterId.toText() # " deferred for " # owner.toText() # ": " # msg, null);
       };
     };
+    // Every top-up attempt in the service lands here — both passes, sweep and
+    // manual alike — so this is the one place the top-up half of the streak
+    // needs to be scored. Placed after the block above so the auto-suspend
+    // warning reads AFTER the failure line that caused it.
+    applyStreakVerdict(owner, canisterId, FailureStreak.topUpVerdict(result));
     switch (feeError) {
       case (?msg) { log(#error, #fee, "fee transfer failed for " # owner.toText() # " (" # canisterId.toText() # "): " # msg, null) };
       case null {};
@@ -896,6 +918,61 @@ persistent actor class Unicycle(
     };
   };
 
+  func streakFor(owner : Principal, canisterId : Principal) : Nat {
+    switch (failureStreak.get(owner)) {
+      case null { 0 };
+      case (?userMap) {
+        switch (userMap.get(canisterId)) { case null { 0 }; case (?n) { n } };
+      };
+    };
+  };
+
+  func clearStreak(owner : Principal, canisterId : Principal) {
+    switch (failureStreak.get(owner)) {
+      case null {};
+      case (?userMap) { ignore userMap.delete(canisterId) };
+    };
+  };
+
+  // Applies ONE servicing verdict for a pair and auto-suspends the entry when
+  // the streak reaches the threshold. The only writer of `failureStreak`
+  // besides `clearStreak`.
+  //
+  // Callers must not invoke this while iterating `tracked` — it can call
+  // `setCanisterSuspendedFor`, which writes into that map. `runCycleSweep`
+  // therefore stages its verdicts and applies them after its snapshot loop.
+  func applyStreakVerdict(owner : Principal, canisterId : Principal, v : FailureStreak.Verdict) {
+    if (v == #neutral) return;
+    // `recordTopUp` can land after a mid-saga removal; refusing here stops it
+    // resurrecting a streak row for a no-longer-tracked pair, the same guard
+    // `setCanisterSuspendedFor` applies for its own write.
+    if (configFor(owner, canisterId) == null) return;
+    let next = FailureStreak.apply(streakFor(owner, canisterId), v);
+    if (next == 0) { clearStreak(owner, canisterId); return };
+    let userMap = switch (failureStreak.get(owner)) {
+      case (?m) m;
+      case null {
+        let fresh = Map.empty<Principal, Nat>();
+        failureStreak.add(owner, fresh);
+        fresh;
+      };
+    };
+    userMap.add(canisterId, next);
+    if (FailureStreak.trips(next, tunable(MAX_CONSECUTIVE_TOPUP_FAILURES))) {
+      // Reuses the ordinary suspension: same 60-day deadline, same expiry
+      // auto-removal. The `configFor` guard above already covers the only way
+      // this can fail, so the result is discarded.
+      ignore setCanisterSuspendedFor(owner, canisterId, true);
+      log(
+        #warn,
+        #topUp,
+        "auto-suspended " # canisterId.toText() # " for " # owner.toText()
+        # " after " # next.toText() # " consecutive failures",
+        null,
+      );
+    };
+  };
+
   // Drops a (owner, canisterId) from the per-owner tracking + top-up history,
   // and drops the shared `cycleHistory[canisterId]` row iff no other owner
   // still tracks the canister. Called by the inline suspend-expiry branch in
@@ -910,6 +987,7 @@ persistent actor class Unicycle(
       case null {};
       case (?userMap) { ignore userMap.delete(canisterId) };
     };
+    clearStreak(owner, canisterId);
     // Scan the live `tracked` post-mutation: the just-removed owner is
     // correctly excluded. If no other owner still tracks the canister, drop
     // the shared readings — otherwise leave them for the remaining trackers.
@@ -2747,12 +2825,17 @@ persistent actor class Unicycle(
       case _ { recordReading(canisterId, #err(primaryError)) };
     };
 
-    switch (cyclesOpt) {
+    switch (configFor(owner, canisterId)) {
       case null {};
-      case (?cycles) {
-        switch (configFor(owner, canisterId)) {
+      case (?cfg) {
+        // Manual checks score exactly like sweeps. Safe to run before the
+        // branch below despite mutating `cfg`'s stored twin: readVerdict only
+        // ever returns #failure when the read failed, and that is precisely the
+        // case where no top-up follows.
+        applyStreakVerdict(owner, canisterId, FailureStreak.readVerdict(cfg, cyclesOpt));
+        switch (cyclesOpt) {
           case null {};
-          case (?cfg) {
+          case (?cycles) {
             switch (Tracking.classifyForTopUp(cfg, cycles, Int.abs(Time.now()))) {
               case (#remove) { removeTrackedEntry(owner, canisterId) };
               case (#topUp amt) { await runTopUps([(owner, canisterId, amt)]) };
@@ -3009,8 +3092,12 @@ persistent actor class Unicycle(
     // the live config so any edits up to this point win.
     let candidates = List.empty<(Principal, Principal, Nat)>();
     let toRemove = List.empty<(Principal, Principal)>();
+    // Staged rather than applied inline: `applyStreakVerdict` can suspend an
+    // entry, which writes into the very `tracked` map this loop is iterating.
+    let readVerdicts = List.empty<(Principal, Principal, FailureStreak.Verdict)>();
     for ((owner, userMap) in tracked.entries()) {
       for ((canisterId, cfg) in userMap.entries()) {
+        readVerdicts.add((owner, canisterId, FailureStreak.readVerdict(cfg, readingByCanister.get(canisterId))));
         switch (readingByCanister.get(canisterId)) {
           case (?cycles) {
             switch (Tracking.classifyForTopUp(cfg, cycles, Int.abs(Time.now()))) {
@@ -3022,6 +3109,11 @@ persistent actor class Unicycle(
           case null {};
         };
       };
+    };
+    // Read verdicts first: an entry whose suspension just expired scores
+    // #neutral, so the removal below still wins for it either way.
+    for ((owner, canisterId, v) in readVerdicts.values()) {
+      applyStreakVerdict(owner, canisterId, v);
     };
     for ((owner, canisterId) in toRemove.values()) {
       removeTrackedEntry(owner, canisterId);
@@ -3682,6 +3774,11 @@ persistent actor class Unicycle(
     // Extend affordance (re-calling with `true` resets the deadline). `false`
     // clears the field. Idempotent: re-calling with the same value is a
     // no-op as far as visible behaviour goes.
+    // Lifting a suspension clears the streak. Without this an un-suspended
+    // entry sits at the threshold and re-suspends on its very next failure —
+    // one sweep of grace instead of five. The SNS twin (`asSnsSetSuspended`)
+    // and the batch path both delegate here, so this covers all three.
+    if (not suspend) { clearStreak(caller, canisterId) };
     let nextSuspendedUntil : ?Nat = if (suspend) {
       ?(Settings.suspendDeadline(Int.abs(Time.now())));
     } else { null };
