@@ -537,3 +537,75 @@ export function KV({ k, children, mono = true }: { k: ReactNode; children?: Reac
     </div>
   );
 }
+
+export const PAGE_SIZES = [10, 20, 50, 100];
+
+// Footer page controls: total, rows-per-page, "X–Y of N", prev/next. Rendered
+// as a panel-head so it reads as the closing rule of a flush table panel.
+// `page` is 0-based and assumed already clamped — the caller owns the clamp
+// because it also owns the fetch.
+export function Pager({
+  total,
+  page,
+  pageSize,
+  onPage,
+  onPageSize,
+  unit = 'record',
+  busy = false,
+}: {
+  total: number;
+  page: number;
+  pageSize: number;
+  onPage: (page: number) => void;
+  onPageSize: (size: number) => void;
+  unit?: string;
+  busy?: boolean;
+}) {
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const start = page * pageSize;
+  const first = total === 0 ? 0 : start + 1;
+  const last = Math.min(start + pageSize, total);
+  return (
+    <div className="panel-head" style={{ borderBottom: 'none', borderTop: '1px solid var(--border)', gap: 12 }}>
+      <span className="mono faint" style={{ fontSize: 11 }}>
+        {total} {unit}{total === 1 ? '' : 's'}
+      </span>
+      <label className="mono faint" style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        Rows
+        <select
+          className="input mono"
+          style={{ height: 26, fontSize: 11.5, width: 64 }}
+          value={pageSize}
+          onChange={(e) => onPageSize(Number(e.target.value))}
+        >
+          {PAGE_SIZES.map((n) => (
+            <option key={n} value={n}>{n}</option>
+          ))}
+        </select>
+      </label>
+      <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span className="mono faint" style={{ fontSize: 11 }}>
+          {first}–{last}
+        </span>
+        <button
+          className="iconbtn"
+          style={{ width: 26, height: 26, opacity: page === 0 || busy ? 0.4 : 1 }}
+          disabled={page === 0 || busy}
+          onClick={() => onPage(Math.max(0, page - 1))}
+          title="Previous page"
+        >
+          <Icon name="chevronR" size={14} style={{ transform: 'rotate(180deg)' }} />
+        </button>
+        <button
+          className="iconbtn"
+          style={{ width: 26, height: 26, opacity: page >= pageCount - 1 || busy ? 0.4 : 1 }}
+          disabled={page >= pageCount - 1 || busy}
+          onClick={() => onPage(Math.min(pageCount - 1, page + 1))}
+          title="Next page"
+        >
+          <Icon name="chevronR" size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}

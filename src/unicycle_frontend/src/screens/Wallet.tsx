@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Identity } from '@icp-sdk/core/agent';
 import { createUnicycleBackendActor } from '../auth/actor';
-import { Panel, Field, Modal, Seg, Empty, ErrorText, TC } from '../ui/primitives';
+import { Panel, Field, Modal, Seg, Empty, ErrorText, Pager, TC } from '../ui/primitives';
 import { Icon } from '../ui/icons';
 import { Sparkline } from '../ui/charts';
 import { fmtAgo, fmtICP, nsToMs, type UserError } from '../ui/format';
@@ -205,53 +205,16 @@ function DepositHistoryPanel({
               );
             })}
           </div>
-          <div
-            className="panel-head"
-            style={{ borderBottom: 'none', borderTop: '1px solid var(--border)', gap: 12 }}
-          >
-            <span className="mono faint" style={{ fontSize: 11 }}>
-              {total} record{total === 1 ? '' : 's'}
-            </span>
-            <label className="mono faint" style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              Rows
-              <select
-                className="input mono"
-                style={{ height: 26, fontSize: 11.5, width: 64 }}
-                value={pageSize}
-                onChange={(e) => {
-                  setPageSize(Number(e.target.value));
-                  setPage(0);
-                }}
-              >
-                {[10, 20, 50, 100].map((n) => (
-                  <option key={n} value={n}>{n}</option>
-                ))}
-              </select>
-            </label>
-            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="mono faint" style={{ fontSize: 11 }}>
-                {start + 1}–{Math.min(start + pageSize, total)}
-              </span>
-              <button
-                className="iconbtn"
-                style={{ width: 26, height: 26, opacity: clampedPage === 0 ? 0.4 : 1 }}
-                disabled={clampedPage === 0}
-                onClick={() => setPage(Math.max(0, clampedPage - 1))}
-                title="Previous page"
-              >
-                <Icon name="chevronR" size={14} style={{ transform: 'rotate(180deg)' }} />
-              </button>
-              <button
-                className="iconbtn"
-                style={{ width: 26, height: 26, opacity: clampedPage >= pageCount - 1 ? 0.4 : 1 }}
-                disabled={clampedPage >= pageCount - 1}
-                onClick={() => setPage(Math.min(pageCount - 1, clampedPage + 1))}
-                title="Next page"
-              >
-                <Icon name="chevronR" size={14} />
-              </button>
-            </div>
-          </div>
+          <Pager
+            total={total}
+            page={clampedPage}
+            pageSize={pageSize}
+            onPage={setPage}
+            onPageSize={(n) => {
+              setPageSize(n);
+              setPage(0);
+            }}
+          />
           <div
             className="faint"
             style={{ padding: '8px var(--pad)', fontSize: 10.5, lineHeight: 1.5, borderTop: '1px solid var(--border)' }}
