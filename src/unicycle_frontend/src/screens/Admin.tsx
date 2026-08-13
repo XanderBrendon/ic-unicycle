@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 import type { Identity } from '@icp-sdk/core/agent';
 import { Principal } from '@icp-sdk/core/principal';
 import { createUnicycleBackendActor } from '../auth/actor';
-import { Panel, Field, KV, StatusBadge, Modal, Empty, Tabs, ErrorText, TC, CopyId } from '../ui/primitives';
+import { Panel, Field, KV, StatusBadge, Modal, Empty, Tabs, ErrorText, Pager, TC, CopyId } from '../ui/primitives';
 import { Icon } from '../ui/icons';
 import { fmtAgo, fmtICP, fmtInt, fmtPid, fmtTC, healthStatus, nsToMs, type UserError } from '../ui/format';
 import { useNow } from '../ui/now';
@@ -15,6 +15,7 @@ import { useAdminSettings } from '../admin/useAdminSettings';
 import { useTunables } from '../admin/useTunables';
 import { useAdmins } from '../admin/useAdmins';
 import { useAdminVisibility } from '../admin/useAdminVisibility';
+import { useAdminTracked, useAdminTopUps } from '../admin/useAdminTables';
 import { useServiceConfig } from '../admin/useServiceConfig';
 import { useFundLp } from '../admin/useFundLp';
 import { useLpPoolBalances } from '../canisters/useLpPoolBalances';
@@ -211,6 +212,62 @@ function AddAdminModal({
   );
 }
 
+// One principal-valued filter box. The backend filter is an exact principal, so
+// the query only fires once the text parses — partial ids just show the hint and
+// cost no request. The debounce covers the case where an intermediate prefix
+// happens to be a valid principal on its way to a longer one.
+function PrincipalFilter({
+  label,
+  value,
+  onChange,
+  width = 210,
+}: {
+  label: string;
+  value: Principal | null;
+  onChange: (p: Principal | null) => void;
+  width?: number;
+}) {
+  const [text, setText] = useState(value?.toString() ?? '');
+  // Re-sync when cleared from outside (the Clear button).
+  useEffect(() => {
+    if (value === null) setText('');
+  }, [value]);
+
+  const trimmed = text.trim();
+  const parsed = useMemo(() => {
+    if (trimmed === '') return null;
+    try {
+      return Principal.fromText(trimmed);
+    } catch {
+      return null;
+    }
+  }, [trimmed]);
+  const invalid = trimmed !== '' && parsed === null;
+
+  useEffect(() => {
+    if (invalid) return;
+    const t = setTimeout(() => {
+      if ((parsed?.toString() ?? null) !== (value?.toString() ?? null)) onChange(parsed);
+    }, 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trimmed, invalid]);
+
+  return (
+    <label style={{ display: 'grid', gap: 3 }}>
+      <span className="eyebrow">{label}</span>
+      <input
+        className="input mono"
+        placeholder="principal…"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        style={{ height: 30, width, fontSize: 11.5, borderColor: invalid ? 'var(--crit)' : undefined }}
+      />
+      {invalid && <span style={{ fontSize: 10, color: 'var(--crit)' }}>not a principal</span>}
+    </label>
+  );
+}
+
 // Spot pool price as human "TC per ICP" from the X96 sqrt price. token0 = ICP
 // (8 dp), token1 = TCYCLES (12 dp): price_raw (TC_e12 per ICP_e8) = (sqrtP/2^96)^2,
 // and TC-per-ICP = price_raw * 1e8 / 1e12. Display-only, so float is fine.
@@ -239,6 +296,8 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
   const tunablesHook = useTunables(identity);
   const adminsHook = useAdmins(identity);
   const visibility = useAdminVisibility(identity);
+  const trackedTable = useAdminTracked(identity);
+  const topUpsTable = useAdminTopUps(identity);
   const config = useServiceConfig(identity);
   const now = useNow();
   const toast = useToast();
@@ -465,8 +524,6 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
   };
 
   const metrics = visibility.metrics;
-  const tracked = visibility.tracked ?? [];
-  const recentTopUps = visibility.topUps ?? [];
   const intervalSecs = visibility.timerInfo?.cycleCheckIntervalSeconds ?? settingsHook.settings?.cycleCheckIntervalSeconds;
 
   return (
@@ -836,122 +893,199 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
       <Panel
         flush
         title="All tracked canisters"
-        eyebrow={`// ${tracked.length} across fleet`}
+        eyebrow={`// ${trackedTable.total} across fleet`}
         actions={
-          <button className="btn sm" onClick={() => visibility.refresh()} disabled={visibility.loading} title="Refresh">
+          <button className="btn sm" onClick={() => trackedTable.refresh()} disabled={trackedTable.loading} title="Refresh">
             <Icon name="refresh" size={13} />
           </button>
         }
       >
-        {tracked.length === 0 ? (
-          <Empty icon="canisters" title="None tracked">No canisters are tracked across the service yet.</Empty>
+        <div className="admin-toolbar">
+          <PrincipalFilter label="owner" value={trackedTable.owner} onChange={trackedTable.setOwner} />
+          <PrincipalFilter label="canister" value={trackedTable.canisterId} onChange={trackedTable.setCanisterId} />
+          {(trackedTable.owner || trackedTable.canisterId) && (
+            <button
+              className="btn sm"
+              onClick={() => {
+                trackedTable.setOwner(null);
+                trackedTable.setCanisterId(null);
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        {trackedTable.error ? (
+          <div className="faint" style={{ fontSize: 11.5, padding: 'var(--pad)' }}>
+            Failed to load tracked canisters: {trackedTable.error}
+          </div>
+        ) : (trackedTable.rows?.length ?? 0) === 0 ? (
+          <Empty icon="canisters" title="None tracked">
+            {trackedTable.owner || trackedTable.canisterId
+              ? 'No tracked canisters match this filter.'
+              : 'No canisters are tracked across the service yet.'}
+          </Empty>
         ) : (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>Owner</th>
-                <th>Canister</th>
-                <th className="num">Balance</th>
-                <th className="num">Min</th>
-                <th className="num">Top-up</th>
-                <th>Status</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {tracked.slice(0, 50).map((row, i) => {
-                const cur =
-                  row.latestReading?.result.__kind__ === 'ok' ? row.latestReading.result.ok : null;
-                const status = healthStatus(
-                  cur,
-                  row.config.minCycleBalance,
-                  row.config.suspendedUntil !== undefined,
-                  { topUpAmount: row.config.cycleTopUpAmount },
-                );
-                return (
-                  <tr key={i}>
-                    <td><CopyId id={row.owner.toString()} head={6} tail={4} size={11} faint /></td>
-                    <td><CopyId id={row.canisterId.toString()} head={8} tail={5} size={11.5} /></td>
-                    <td className="num mono"><TC raw={cur} /></td>
-                    <td className="num mono"><TC raw={row.config.minCycleBalance} /></td>
-                    <td className="num mono"><TC raw={row.config.cycleTopUpAmount} /></td>
-                    <td>
-                      <StatusBadge status={status} dot={false} />
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        className="iconbtn"
-                        style={{ width: 27, height: 27 }}
-                        title="Remove tracked canister"
-                        onClick={() => setRemoveTarget({ owner: row.owner, canisterId: row.canisterId })}
-                      >
-                        <Icon name="trash" size={13} />
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Owner</th>
+                  <th>Canister</th>
+                  <th className="num">Balance</th>
+                  <th className="num">Min</th>
+                  <th className="num">Top-up</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {(trackedTable.rows ?? []).map((row, i) => {
+                  const cur =
+                    row.latestReading?.result.__kind__ === 'ok' ? row.latestReading.result.ok : null;
+                  const status = healthStatus(
+                    cur,
+                    row.config.minCycleBalance,
+                    row.config.suspendedUntil !== undefined,
+                    { topUpAmount: row.config.cycleTopUpAmount },
+                  );
+                  return (
+                    <tr key={i}>
+                      <td><CopyId id={row.owner.toString()} head={6} tail={4} size={11} faint /></td>
+                      <td><CopyId id={row.canisterId.toString()} head={8} tail={5} size={11.5} /></td>
+                      <td className="num mono"><TC raw={cur} /></td>
+                      <td className="num mono"><TC raw={row.config.minCycleBalance} /></td>
+                      <td className="num mono"><TC raw={row.config.cycleTopUpAmount} /></td>
+                      <td>
+                        <StatusBadge status={status} dot={false} />
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          className="iconbtn"
+                          style={{ width: 27, height: 27 }}
+                          title="Remove tracked canister"
+                          onClick={() => setRemoveTarget({ owner: row.owner, canisterId: row.canisterId })}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <Pager
+              total={trackedTable.total}
+              page={trackedTable.page}
+              pageSize={trackedTable.pageSize}
+              onPage={trackedTable.setPage}
+              onPageSize={trackedTable.setPageSize}
+              unit="canister"
+              busy={trackedTable.loading}
+            />
+          </>
         )}
       </Panel>
 
-      <Panel flush title="Recent top-ups" eyebrow="// newest first">
-        {recentTopUps.length === 0 ? (
-          <Empty icon="bolt" title="No top-ups yet">No top-up attempts recorded across the service.</Empty>
+      <Panel
+        flush
+        title="Recent top-ups"
+        eyebrow="// newest first"
+        actions={
+          <button className="btn sm" onClick={() => topUpsTable.refresh()} disabled={topUpsTable.loading} title="Refresh">
+            <Icon name="refresh" size={13} />
+          </button>
+        }
+      >
+        <div className="admin-toolbar">
+          <PrincipalFilter label="owner" value={topUpsTable.owner} onChange={topUpsTable.setOwner} />
+          <PrincipalFilter label="canister" value={topUpsTable.canisterId} onChange={topUpsTable.setCanisterId} />
+          {(topUpsTable.owner || topUpsTable.canisterId) && (
+            <button
+              className="btn sm"
+              onClick={() => {
+                topUpsTable.setOwner(null);
+                topUpsTable.setCanisterId(null);
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        {topUpsTable.error ? (
+          <div className="faint" style={{ fontSize: 11.5, padding: 'var(--pad)' }}>
+            Failed to load top-ups: {topUpsTable.error}
+          </div>
+        ) : (topUpsTable.rows?.length ?? 0) === 0 ? (
+          <Empty icon="bolt" title="No top-ups yet">
+            {topUpsTable.owner || topUpsTable.canisterId
+              ? 'No top-up attempts match this filter.'
+              : 'No top-up attempts recorded across the service.'}
+          </Empty>
         ) : (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>When</th>
-                <th>Owner</th>
-                <th>Canister</th>
-                <th className="num">Amount</th>
-                <th>Result</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recentTopUps.slice(0, 20).map((row, i) => {
-                const u = row.topUp;
-                const ok = u.result.__kind__ === 'ok';
-                return (
-                  <tr key={i}>
-                    <td className="mono faint" style={{ fontSize: 11 }}>{fmtAgo(nsToMs(u.attemptedAt), now)}</td>
-                    <td><CopyId id={row.owner.toString()} head={6} tail={4} size={11} faint /></td>
-                    <td><CopyId id={row.canisterId.toString()} head={7} tail={4} size={11.5} /></td>
-                    <td className="num mono" style={{ fontWeight: 600 }}><TC raw={u.amount} /> TC</td>
-                    <td>
-                      {ok && u.result.__kind__ === 'ok' ? (
-                        <span className="badge ok">block {u.result.ok.toString()}</span>
-                      ) : u.result.__kind__ === 'deferred' ? (
-                        <>
-                          <span className="badge warn">pending</span>
-                          <div
-                            className="mono"
-                            style={{ fontSize: 9.5, color: 'var(--warn)', marginTop: 3, maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.4 }}
-                          >
-                            {u.result.deferred}
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <span className="badge crit">err</span>
-                          {u.result.__kind__ === 'err' && (
+          <>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Owner</th>
+                  <th>Canister</th>
+                  <th className="num">Amount</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(topUpsTable.rows ?? []).map((row, i) => {
+                  const u = row.topUp;
+                  const ok = u.result.__kind__ === 'ok';
+                  return (
+                    <tr key={i}>
+                      <td className="mono faint" style={{ fontSize: 11 }}>{fmtAgo(nsToMs(u.attemptedAt), now)}</td>
+                      <td><CopyId id={row.owner.toString()} head={6} tail={4} size={11} faint /></td>
+                      <td><CopyId id={row.canisterId.toString()} head={7} tail={4} size={11.5} /></td>
+                      <td className="num mono" style={{ fontWeight: 600 }}><TC raw={u.amount} /> TC</td>
+                      <td>
+                        {ok && u.result.__kind__ === 'ok' ? (
+                          <span className="badge ok">block {u.result.ok.toString()}</span>
+                        ) : u.result.__kind__ === 'deferred' ? (
+                          <>
+                            <span className="badge warn">pending</span>
                             <div
                               className="mono"
-                              style={{ fontSize: 9.5, color: 'var(--crit)', marginTop: 3, maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.4 }}
+                              style={{ fontSize: 9.5, color: 'var(--warn)', marginTop: 3, maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.4 }}
                             >
-                              {u.result.err}
+                              {u.result.deferred}
                             </div>
-                          )}
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                          </>
+                        ) : (
+                          <>
+                            <span className="badge crit">err</span>
+                            {u.result.__kind__ === 'err' && (
+                              <div
+                                className="mono"
+                                style={{ fontSize: 9.5, color: 'var(--crit)', marginTop: 3, maxWidth: 280, whiteSpace: 'normal', lineHeight: 1.4 }}
+                              >
+                                {u.result.err}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <Pager
+              total={topUpsTable.total}
+              page={topUpsTable.page}
+              pageSize={topUpsTable.pageSize}
+              onPage={topUpsTable.setPage}
+              onPageSize={topUpsTable.setPageSize}
+              unit="top-up"
+              busy={topUpsTable.loading}
+            />
+          </>
         )}
       </Panel>
         </>
@@ -989,7 +1123,12 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
                     ),
                   );
                   setRemoveTarget(null);
-                  if (res.ok) visibility.refresh();
+                  if (res.ok) {
+                    // The row leaves the current page and the metrics strip's
+                    // tracked count drops — both need a re-read.
+                    trackedTable.refresh();
+                    visibility.refresh();
+                  }
                 }}
               >
                 {removeBusy ? 'Removing…' : 'Remove'}

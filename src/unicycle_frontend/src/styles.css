@@ -466,6 +466,13 @@ td .id { font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: var
 .hist-table-wrap { overflow-y: auto; overflow-x: hidden; }
 .fleet-toolbar .input-suffix { width: 218px; margin-left: auto; }
 
+/* Admin table filters. Bottom-aligned so the eyebrow labels stack above inputs
+   of differing heights and the Clear button lines up with the input baseline. */
+.admin-toolbar {
+  display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap;
+  padding: 10px var(--pad); border-bottom: 1px solid var(--border);
+}
+
 /* ---- Wallet token rows wrap their actions at every width ----
    A row is icon + name + balance + buttons on one line. None of those shrink:
    the balance is a ledger amount, so its width is unbounded, and the buttons
