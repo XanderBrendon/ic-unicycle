@@ -6,15 +6,14 @@ import { AdminRemoveCanisterError } from '../bindings/unicycle_backend/unicycle_
 import type {
   AdminMetrics,
   AdminTimerInfo,
-  AdminTopUpRow,
-  AdminTrackedRow,
 } from '../bindings/unicycle_backend/unicycle_backend';
 
 export type RemoveTrackedResult = { ok: true } | { ok: false; message: string; detail?: string };
 
+// Service-wide metrics + timer state. The two big tables are paged separately
+// (see useAdminTables) so they can be filtered and navigated independently of
+// this strip's refresh.
 export interface AdminVisibilityState {
-  tracked: AdminTrackedRow[] | null;
-  topUps: AdminTopUpRow[] | null;
   timerInfo: AdminTimerInfo | null;
   metrics: AdminMetrics | null;
   loading: boolean;
@@ -23,11 +22,7 @@ export interface AdminVisibilityState {
   removeTracked: (owner: Principal, canisterId: Principal) => Promise<RemoveTrackedResult>;
 }
 
-const TOP_UPS_LIMIT = 100n;
-
 export function useAdminVisibility(identity: Identity | null): AdminVisibilityState {
-  const [tracked, setTracked] = useState<AdminTrackedRow[] | null>(null);
-  const [topUps, setTopUps] = useState<AdminTopUpRow[] | null>(null);
   const [timerInfo, setTimerInfo] = useState<AdminTimerInfo | null>(null);
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [loading, setLoading] = useState(false);
@@ -61,8 +56,6 @@ export function useAdminVisibility(identity: Identity | null): AdminVisibilitySt
 
   useEffect(() => {
     if (!identity) {
-      setTracked(null);
-      setTopUps(null);
       setTimerInfo(null);
       setMetrics(null);
       setError(null);
@@ -74,24 +67,12 @@ export function useAdminVisibility(identity: Identity | null): AdminVisibilitySt
     setLoading(true);
 
     const backend = createUnicycleBackendActor(identity);
-    Promise.all([
-      backend.adminListAllTracked(),
-      backend.adminListRecentTopUps(TOP_UPS_LIMIT),
-      backend.adminGetTimerInfo(),
-      backend.adminGetMetrics(),
-    ])
-      .then(([t, tu, ti, m]) => {
+    Promise.all([backend.adminGetTimerInfo(), backend.adminGetMetrics()])
+      .then(([ti, m]) => {
         if (cancelled) return;
-        setTracked(t.__kind__ === 'ok' ? t.ok : null);
-        setTopUps(tu.__kind__ === 'ok' ? tu.ok : null);
         setTimerInfo(ti.__kind__ === 'ok' ? ti.ok : null);
         setMetrics(m.__kind__ === 'ok' ? m.ok : null);
-        const firstErr =
-          (t.__kind__ === 'err' && t.err) ||
-          (tu.__kind__ === 'err' && tu.err) ||
-          (ti.__kind__ === 'err' && ti.err) ||
-          (m.__kind__ === 'err' && m.err) ||
-          null;
+        const firstErr = (ti.__kind__ === 'err' && ti.err) || (m.__kind__ === 'err' && m.err) || null;
         setError(firstErr ? JSON.stringify(firstErr) : null);
         setLoading(false);
       })
@@ -106,5 +87,5 @@ export function useAdminVisibility(identity: Identity | null): AdminVisibilitySt
     };
   }, [identity, tick]);
 
-  return { tracked, topUps, timerInfo, metrics, loading, error, refresh, removeTracked };
+  return { timerInfo, metrics, loading, error, refresh, removeTracked };
 }
