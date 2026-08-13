@@ -2,8 +2,8 @@
 // audit log (adminGetLogs). Timer-driven entries have no caller; admin/SNS
 // actions carry the caller principal.
 import type { Identity } from '@icp-sdk/core/agent';
-import { Panel, Empty, Seg } from '../ui/primitives';
-import { fmtDateTime, fmtPid, nsToMs } from '../ui/format';
+import { Panel, Empty, Seg, CopyId } from '../ui/primitives';
+import { fmtDateTime, nsToMs } from '../ui/format';
 import { useAdminLogs } from '../admin/useAdminLogs';
 import {
   LogCategory,
@@ -53,8 +53,12 @@ function LogRow({ entry }: { entry: LogEntry }) {
       <td>{levelBadge(entry.level)}</td>
       <td className="mono faint" style={{ fontSize: 11 }}>{entry.category}</td>
       <td className="mono" style={{ fontSize: 11.5, wordBreak: 'break-word' }}>{entry.message}</td>
-      <td className="mono faint" style={{ fontSize: 11 }} title={entry.caller?.toText()}>
-        {entry.caller ? fmtPid(entry.caller.toText(), 6, 4) : '—'}
+      <td>
+        {entry.caller ? (
+          <CopyId id={entry.caller.toText()} head={6} tail={4} size={11} faint />
+        ) : (
+          <span className="mono faint" style={{ fontSize: 11 }}>—</span>
+        )}
       </td>
     </tr>
   );

@@ -731,7 +731,9 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
           {/* service funding */}
           <Panel title="Service funding" eyebrow="// fee routing">
             <div className="grid rg2" style={{ gap: '0 22px' }}>
-              <KV k="Primary admin">{funding?.primaryAdmin ? fmtPid(funding.primaryAdmin.toString(), 8, 5) : '—'}</KV>
+              <KV k="Primary admin">
+                {funding?.primaryAdmin ? <CopyId id={funding.primaryAdmin.toString()} head={8} tail={5} /> : '—'}
+              </KV>
               <KV k="Funding threshold">{funding ? <TC raw={funding.serviceFundingThresholdTcycles} /> : '—'} TC</KV>
               <KV k="Subaccount balance">{funding ? <TC raw={funding.primaryAdminSubaccountTcycles} /> : '—'} TC</KV>
               <KV k="Routing">
@@ -801,7 +803,9 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
               </div>
             </Field>
             <div style={{ marginTop: 12 }}>
-              <KV k="SNS-Wasm registry">{config.snsWasm ? fmtPid(config.snsWasm.toString(), 8, 5) : '—'}</KV>
+              <KV k="SNS-Wasm registry">
+                {config.snsWasm ? <CopyId id={config.snsWasm.toString()} head={8} tail={5} /> : '—'}
+              </KV>
             </div>
             <div className="faint" style={{ fontSize: 10.5, marginTop: 8 }}>
               Static init-arg config — set at deploy, not runtime-changeable.
@@ -878,7 +882,7 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
               loyalty.topContributors.map(([pid, sh], i) => (
                 <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 0' }}>
                   <span className="mono faint" style={{ fontSize: 11, width: 16 }}>{i + 1}</span>
-                  <span className="mono" style={{ fontSize: 11.5, flex: 1 }}>{fmtPid(pid.toString(), 8, 5)}</span>
+                  <span style={{ flex: 1, minWidth: 0 }}><CopyId id={pid.toString()} head={8} tail={5} /></span>
                   <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}><TC raw={sh} /> TC</span>
                 </div>
               ))
@@ -1137,8 +1141,9 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
           }
         >
           <div style={{ fontSize: 13 }}>
-            <span className="mono">{fmtPid(removeTarget.canisterId.toString(), 8, 5)}</span> will stop being monitored for owner{' '}
-            <span className="mono">{fmtPid(removeTarget.owner.toString(), 6, 4)}</span>. They can re-add it later.
+            <CopyId id={removeTarget.canisterId.toString()} head={8} tail={5} size={12.5} /> will stop being monitored for
+            owner <CopyId id={removeTarget.owner.toString()} head={6} tail={4} size={12.5} faint />. They can re-add it
+            later.
           </div>
         </Modal>
       )}
