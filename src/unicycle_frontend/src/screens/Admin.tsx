@@ -537,32 +537,164 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
         </div>
       </Panel>
 
-      <div className="grid rg2" style={{ alignItems: 'start' }}>
-        {/* settings */}
-        <Panel
-          title="Settings"
-          eyebrow="// tunable params"
-          actions={
-            <button className="btn sm accent" disabled={!dirty || !parsedSettings} onClick={saveSettings}>
-              {dirty ? 'Save' : 'Saved'}
-            </button>
-          }
-        >
-          {form ? (
-            SETTING_FIELDS.map((f) => (
-              <SettingRow
-                key={f.key}
-                label={f.label}
-                hint={f.hint}
-                value={form[f.key]}
-                onChange={(v) => setForm((prev) => (prev ? { ...prev, [f.key]: v } : prev))}
-              />
-            ))
-          ) : (
-            <div className="faint">Loading settings…</div>
-          )}
-        </Panel>
+      <div className="grid admin-cols">
+        {/* left column */}
+        <div className="grid" style={{ gap: 'var(--gap)' }}>
+          {/* settings */}
+          <Panel
+            title="Settings"
+            eyebrow="// tunable params"
+            actions={
+              <button className="btn sm accent" disabled={!dirty || !parsedSettings} onClick={saveSettings}>
+                {dirty ? 'Save' : 'Saved'}
+              </button>
+            }
+          >
+            {form ? (
+              SETTING_FIELDS.map((f) => (
+                <SettingRow
+                  key={f.key}
+                  label={f.label}
+                  hint={f.hint}
+                  value={form[f.key]}
+                  onChange={(v) => setForm((prev) => (prev ? { ...prev, [f.key]: v } : prev))}
+                />
+              ))
+            ) : (
+              <div className="faint">Loading settings…</div>
+            )}
+          </Panel>
 
+          {/* fee pool / LP */}
+          <Panel
+            title="Fee pool & LP"
+            eyebrow="// liquidity"
+            actions={
+              <button className="btn sm" onClick={() => setInfoTick((n) => n + 1)}>
+                <Icon name="refresh" size={13} />
+                Refresh
+              </button>
+            }
+          >
+            <div className="grid rg4" style={{ gap: '0 16px', marginBottom: 12 }}>
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 5 }}>Fee pool</div>
+                <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
+                  {lp ? <TC raw={lp.feePoolBalanceTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
+                </div>
+              </div>
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 5 }}>Cumulative</div>
+                <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
+                  {lp ? <TC raw={lp.cumulativeFeesTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
+                </div>
+              </div>
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 5 }}>Admin funded</div>
+                <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
+                  {lp ? <TC raw={lp.cumulativeAdminFundedTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
+                </div>
+              </div>
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 5 }}>Position</div>
+                <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
+                  {lp?.lpPositionId !== undefined ? `#${lp.lpPositionId.toString()}` : '—'}
+                </div>
+              </div>
+            </div>
+            {lp?.lpPositionId !== undefined && (
+              <div style={{ marginBottom: 12 }}>
+                <div className="eyebrow" style={{ marginBottom: 6 }}>Position balances // live from pool</div>
+                {poolBal.error ? (
+                  <div className="faint" style={{ fontSize: 11.5 }}>Pool read failed: {poolBal.error}</div>
+                ) : !poolBal.data ? (
+                  <div className="faint" style={{ fontSize: 11.5 }}>{poolBal.loading ? 'Loading…' : '—'}</div>
+                ) : (
+                  <>
+                    <div className="grid rg3" style={{ gap: '0 16px' }}>
+                      <PoolBalCell label="In position" icp={poolBal.data.positionIcp} tc={poolBal.data.positionTcycles} />
+                      <PoolBalCell label="Unused (not in pool)" icp={poolBal.data.unusedIcp} tc={poolBal.data.unusedTcycles} />
+                      <PoolBalCell label="Unclaimed fees" icp={poolBal.data.unclaimedIcp} tc={poolBal.data.unclaimedTcycles} />
+                    </div>
+                    <div className="faint mono" style={{ fontSize: 11, marginTop: 6 }}>
+                      pool price ≈ 1 ICP : {fmtTC(tcPerIcpFromSqrt(poolBal.data.sqrtPriceX96), 2)} TC
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            <Field
+              label="Fund position from wallet"
+              hint="TCYCLES — adds liquidity to the position; reward share unchanged"
+              error={fundError ? <ErrorText error={fundError} /> : undefined}
+            >
+              <div className="input-group">
+                <input
+                  className="input mono"
+                  placeholder="0.0 TC"
+                  value={fundAmount}
+                  onChange={(e) => setFundAmount(e.target.value)}
+                  disabled={fundBusy}
+                  style={{ flex: 1 }}
+                />
+                <button className="btn" onClick={doFund} disabled={fundBusy || fundRaw === null || fundRaw <= 0n}>
+                  {fundLp.status.kind === 'approving' ? 'Approving…' : fundLp.status.kind === 'funding' ? 'Funding…' : 'Fund'}
+                </button>
+              </div>
+            </Field>
+            <div className="eyebrow" style={{ marginBottom: 6, marginTop: 14 }}>Recent LP drains</div>
+            {lp && lp.lpHistory.length > 0 ? (
+              <table className="tbl" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>When</th>
+                    <th className="num">T in</th>
+                    <th className="num">ICP out</th>
+                    <th>Outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lp.lpHistory.map((e, i) => (
+                    <tr key={i}>
+                      <td className="mono faint" style={{ fontSize: 11 }}>{fmtAgo(nsToMs(e.at), now)}</td>
+                      <td className="num mono"><TC raw={e.tcyclesIn} /></td>
+                      <td className="num mono">{fmtICP(e.icpOut, 2)}</td>
+                      <td>
+                        {e.outcome.__kind__ === 'ok' ? <span className="badge ok">ok</span> : <span className="badge crit">err</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <div className="faint" style={{ fontSize: 11.5 }}>No LP drains recorded.</div>
+            )}
+          </Panel>
+
+          {/* service funding */}
+          <Panel title="Service funding" eyebrow="// fee routing">
+            <div className="grid rg2" style={{ gap: '0 22px' }}>
+              <KV k="Primary admin">{funding?.primaryAdmin ? fmtPid(funding.primaryAdmin.toString(), 8, 5) : '—'}</KV>
+              <KV k="Funding threshold">{funding ? <TC raw={funding.serviceFundingThresholdTcycles} /> : '—'} TC</KV>
+              <KV k="Subaccount balance">{funding ? <TC raw={funding.primaryAdminSubaccountTcycles} /> : '—'} TC</KV>
+              <KV k="Routing">
+                {funding ? (
+                  funding.feeRoutingToService ? (
+                    <span className="badge warn">→ service</span>
+                  ) : (
+                    <span className="badge ok">→ LP pool</span>
+                  )
+                ) : (
+                  '—'
+                )}
+              </KV>
+              <KV k="Cumulative fees">{funding ? <TC raw={funding.cumulativeFeesTcycles} /> : '—'} TC</KV>
+              <KV k="…redirected">{funding ? <TC raw={funding.cumulativeServiceFundingTcycles} /> : '—'} TC</KV>
+            </div>
+          </Panel>
+        </div>
+
+        {/* right column */}
         <div className="grid" style={{ gap: 'var(--gap)' }}>
           {/* runtime tunables — compiled constants with per-key overrides */}
           <Panel title="Constants" eyebrow="// runtime overrides">
@@ -663,171 +795,42 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
               ))
             )}
           </Panel>
-        </div>
-      </div>
 
-      {/* fee pool / LP + loyalty */}
-      <div className="grid rg2" style={{ alignItems: 'start' }}>
-        <Panel
-          title="Fee pool & LP"
-          eyebrow="// liquidity"
-          actions={
-            <button className="btn sm" onClick={() => setInfoTick((n) => n + 1)}>
-              <Icon name="refresh" size={13} />
-              Refresh
-            </button>
-          }
-        >
-          <div className="grid rg4" style={{ gap: '0 16px', marginBottom: 12 }}>
-            <div>
-              <div className="eyebrow" style={{ marginBottom: 5 }}>Fee pool</div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
-                {lp ? <TC raw={lp.feePoolBalanceTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
-              </div>
-            </div>
-            <div>
-              <div className="eyebrow" style={{ marginBottom: 5 }}>Cumulative</div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
-                {lp ? <TC raw={lp.cumulativeFeesTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
-              </div>
-            </div>
-            <div>
-              <div className="eyebrow" style={{ marginBottom: 5 }}>Admin funded</div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
-                {lp ? <TC raw={lp.cumulativeAdminFundedTcycles} /> : '—'} <span className="faint" style={{ fontSize: 10 }}>TC</span>
-              </div>
-            </div>
-            <div>
-              <div className="eyebrow" style={{ marginBottom: 5 }}>Position</div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
-                {lp?.lpPositionId !== undefined ? `#${lp.lpPositionId.toString()}` : '—'}
-              </div>
-            </div>
-          </div>
-          {lp?.lpPositionId !== undefined && (
-            <div style={{ marginBottom: 12 }}>
-              <div className="eyebrow" style={{ marginBottom: 6 }}>Position balances // live from pool</div>
-              {poolBal.error ? (
-                <div className="faint" style={{ fontSize: 11.5 }}>Pool read failed: {poolBal.error}</div>
-              ) : !poolBal.data ? (
-                <div className="faint" style={{ fontSize: 11.5 }}>{poolBal.loading ? 'Loading…' : '—'}</div>
-              ) : (
-                <>
-                  <div className="grid rg3" style={{ gap: '0 16px' }}>
-                    <PoolBalCell label="In position" icp={poolBal.data.positionIcp} tc={poolBal.data.positionTcycles} />
-                    <PoolBalCell label="Unused (not in pool)" icp={poolBal.data.unusedIcp} tc={poolBal.data.unusedTcycles} />
-                    <PoolBalCell label="Unclaimed fees" icp={poolBal.data.unclaimedIcp} tc={poolBal.data.unclaimedTcycles} />
-                  </div>
-                  <div className="faint mono" style={{ fontSize: 11, marginTop: 6 }}>
-                    pool price ≈ 1 ICP : {fmtTC(tcPerIcpFromSqrt(poolBal.data.sqrtPriceX96), 2)} TC
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-          <Field
-            label="Fund position from wallet"
-            hint="TCYCLES — adds liquidity to the position; reward share unchanged"
-            error={fundError ? <ErrorText error={fundError} /> : undefined}
-          >
-            <div className="input-group">
-              <input
-                className="input mono"
-                placeholder="0.0 TC"
-                value={fundAmount}
-                onChange={(e) => setFundAmount(e.target.value)}
-                disabled={fundBusy}
-                style={{ flex: 1 }}
-              />
-              <button className="btn" onClick={doFund} disabled={fundBusy || fundRaw === null || fundRaw <= 0n}>
-                {fundLp.status.kind === 'approving' ? 'Approving…' : fundLp.status.kind === 'funding' ? 'Funding…' : 'Fund'}
+          {/* loyalty */}
+          <Panel
+            title="Loyalty rebates"
+            eyebrow="// US18 surplus sharing"
+            actions={
+              <button className="btn sm" onClick={harvest}>
+                <Icon name="bolt" size={13} />
+                Harvest now
               </button>
+            }
+          >
+            <div className="grid rg2" style={{ gap: '0 22px', marginBottom: 12 }}>
+              <KV k="Total shares">{loyalty ? <TC raw={loyalty.totalSharesTcycles} /> : '—'} TC</KV>
+              <KV k="Contributors">{loyalty ? fmtInt(loyalty.contributorCount) : '—'}</KV>
+              <KV k="Cumulative surplus">{loyalty ? <TC raw={loyalty.cumulativeSurplusRewardsTcycles} /> : '—'} TC</KV>
+              <KV k="Rebates granted">{loyalty ? <TC raw={loyalty.cumulativeRebatesGrantedTcycles} /> : '—'} TC</KV>
+              <KV k="Outstanding">
+                <span className="accent">{loyalty ? <TC raw={loyalty.outstandingRebateCreditTcycles} /> : '—'} TC</span>
+              </KV>
             </div>
-          </Field>
-          <div className="eyebrow" style={{ marginBottom: 6, marginTop: 14 }}>Recent LP drains</div>
-          {lp && lp.lpHistory.length > 0 ? (
-            <table className="tbl" style={{ width: '100%' }}>
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th className="num">T in</th>
-                  <th className="num">ICP out</th>
-                  <th>Outcome</th>
-                </tr>
-              </thead>
-              <tbody>
-                {lp.lpHistory.map((e, i) => (
-                  <tr key={i}>
-                    <td className="mono faint" style={{ fontSize: 11 }}>{fmtAgo(nsToMs(e.at), now)}</td>
-                    <td className="num mono"><TC raw={e.tcyclesIn} /></td>
-                    <td className="num mono">{fmtICP(e.icpOut, 2)}</td>
-                    <td>
-                      {e.outcome.__kind__ === 'ok' ? <span className="badge ok">ok</span> : <span className="badge crit">err</span>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <div className="faint" style={{ fontSize: 11.5 }}>No LP drains recorded.</div>
-          )}
-        </Panel>
-
-        <Panel
-          title="Loyalty rebates"
-          eyebrow="// US18 surplus sharing"
-          actions={
-            <button className="btn sm" onClick={harvest}>
-              <Icon name="bolt" size={13} />
-              Harvest now
-            </button>
-          }
-        >
-          <div className="grid rg2" style={{ gap: '0 22px', marginBottom: 12 }}>
-            <KV k="Total shares">{loyalty ? <TC raw={loyalty.totalSharesTcycles} /> : '—'} TC</KV>
-            <KV k="Contributors">{loyalty ? fmtInt(loyalty.contributorCount) : '—'}</KV>
-            <KV k="Cumulative surplus">{loyalty ? <TC raw={loyalty.cumulativeSurplusRewardsTcycles} /> : '—'} TC</KV>
-            <KV k="Rebates granted">{loyalty ? <TC raw={loyalty.cumulativeRebatesGrantedTcycles} /> : '—'} TC</KV>
-            <KV k="Outstanding">
-              <span className="accent">{loyalty ? <TC raw={loyalty.outstandingRebateCreditTcycles} /> : '—'} TC</span>
-            </KV>
-          </div>
-          <div className="eyebrow" style={{ marginBottom: 6 }}>Top contributors</div>
-          {loyalty && loyalty.topContributors.length > 0 ? (
-            loyalty.topContributors.map(([pid, sh], i) => (
-              <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 0' }}>
-                <span className="mono faint" style={{ fontSize: 11, width: 16 }}>{i + 1}</span>
-                <span className="mono" style={{ fontSize: 11.5, flex: 1 }}>{fmtPid(pid.toString(), 8, 5)}</span>
-                <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}><TC raw={sh} /> TC</span>
-              </div>
-            ))
-          ) : (
-            <div className="faint" style={{ fontSize: 11.5 }}>No contributors yet.</div>
-          )}
-        </Panel>
-      </div>
-
-      {/* service funding */}
-      <Panel title="Service funding" eyebrow="// fee routing">
-        <div className="grid rg3" style={{ gap: '0 22px' }}>
-          <KV k="Primary admin">{funding?.primaryAdmin ? fmtPid(funding.primaryAdmin.toString(), 8, 5) : '—'}</KV>
-          <KV k="Funding threshold">{funding ? <TC raw={funding.serviceFundingThresholdTcycles} /> : '—'} TC</KV>
-          <KV k="Subaccount balance">{funding ? <TC raw={funding.primaryAdminSubaccountTcycles} /> : '—'} TC</KV>
-          <KV k="Routing">
-            {funding ? (
-              funding.feeRoutingToService ? (
-                <span className="badge warn">→ service</span>
-              ) : (
-                <span className="badge ok">→ LP pool</span>
-              )
+            <div className="eyebrow" style={{ marginBottom: 6 }}>Top contributors</div>
+            {loyalty && loyalty.topContributors.length > 0 ? (
+              loyalty.topContributors.map(([pid, sh], i) => (
+                <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 0' }}>
+                  <span className="mono faint" style={{ fontSize: 11, width: 16 }}>{i + 1}</span>
+                  <span className="mono" style={{ fontSize: 11.5, flex: 1 }}>{fmtPid(pid.toString(), 8, 5)}</span>
+                  <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}><TC raw={sh} /> TC</span>
+                </div>
+              ))
             ) : (
-              '—'
+              <div className="faint" style={{ fontSize: 11.5 }}>No contributors yet.</div>
             )}
-          </KV>
-          <KV k="Cumulative fees">{funding ? <TC raw={funding.cumulativeFeesTcycles} /> : '—'} TC</KV>
-          <KV k="…redirected">{funding ? <TC raw={funding.cumulativeServiceFundingTcycles} /> : '—'} TC</KV>
+          </Panel>
         </div>
-      </Panel>
+      </div>
 
       {/* all tracked + recent top-ups */}
       <Panel
