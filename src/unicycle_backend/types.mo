@@ -600,6 +600,20 @@ module {
     topUp : TopUp;
   };
 
+  // Offset/limit page request for the admin tables (2026-08-13 design). A null
+  // filter field matches anything. `limit` is clamped server-side.
+  public type AdminPageArg = {
+    offset : Nat;
+    limit : Nat;
+    owner : ?Principal;
+    canisterId : ?Principal;
+  };
+
+  // `total` is the count MATCHING THE FILTER, before offset/limit — it is the
+  // page-count denominator, not the size of `rows`.
+  public type AdminTrackedPage = { rows : [AdminTrackedRow]; total : Nat };
+  public type AdminTopUpPage = { rows : [AdminTopUpRow]; total : Nat };
+
   public type AdminTimerInfo = {
     cycleCheckIntervalSeconds : Nat;
   };

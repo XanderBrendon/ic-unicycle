@@ -70,8 +70,8 @@ type Unicycle =
    adminGetServiceFundingInfo: () -> (Result_18);
    adminGetTimerInfo: () -> (Result_17) query;
    adminHarvestLpRewards: () -> (Result_16);
-   adminListAllTracked: () -> (Result_15) query;
-   adminListRecentTopUps: (limit: nat) -> (Result_14) query;
+   adminListTracked: (arg: AdminPageArg) -> (Result_15) query;
+   adminListTopUps: (arg: AdminPageArg) -> (Result_14) query;
    adminRemoveCanister: (owner: principal, canisterId: principal) -> (Result_25);
    adminListTunables: () -> (Result_26) query;
    adminSetPendingHarvestIcp: (amount: nat) -> (Result_3);
@@ -547,12 +547,12 @@ type Result_16 =
 type Result_15 =
  variant {
    err: AdminError;
-   ok: vec AdminTrackedRow;
+   ok: AdminTrackedPage;
  };
 type Result_14 =
  variant {
    err: AdminError;
-   ok: vec AdminTopUpRow;
+   ok: AdminTopUpPage;
  };
 type Result_13 =
  variant {
@@ -748,6 +748,23 @@ type AdminTopUpRow =
    canisterId: principal;
    owner: principal;
    topUp: TopUp;
+ };
+type AdminPageArg =
+ record {
+   canisterId: opt principal;
+   limit: nat;
+   offset: nat;
+   owner: opt principal;
+ };
+type AdminTrackedPage =
+ record {
+   rows: vec AdminTrackedRow;
+   total: nat;
+ };
+type AdminTopUpPage =
+ record {
+   rows: vec AdminTopUpRow;
+   total: nat;
  };
 type AdminTimerInfo = record {cycleCheckIntervalSeconds: nat;};
 type AdminSettings =

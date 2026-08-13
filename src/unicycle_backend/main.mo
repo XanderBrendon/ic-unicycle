@@ -40,6 +40,7 @@ import NumFmt "lib/NumFmt";
 import RateLimit "lib/RateLimit";
 import TokenBucket "lib/TokenBucket";
 import BatchTrack "lib/BatchTrack";
+import AdminPage "lib/AdminPage";
 import Tunables "lib/Tunables";
 import SnsWithdraw "lib/SnsWithdraw";
 import SnsDeregister "lib/SnsDeregister";
@@ -105,6 +106,9 @@ persistent actor class Unicycle(
   public type AdminSettings = Types.AdminSettings;
   public type AdminTrackedRow = Types.AdminTrackedRow;
   public type AdminTopUpRow = Types.AdminTopUpRow;
+  public type AdminPageArg = Types.AdminPageArg;
+  public type AdminTrackedPage = Types.AdminTrackedPage;
+  public type AdminTopUpPage = Types.AdminTopUpPage;
   public type AdminTimerInfo = Types.AdminTimerInfo;
   public type TimerSchedule = Types.TimerSchedule;
   public type AdminMetrics = Types.AdminMetrics;
@@ -5514,42 +5518,99 @@ persistent actor class Unicycle(
     #ok();
   };
 
-  public shared query ({ caller }) func adminListAllTracked() : async Result.Result<[AdminTrackedRow], AdminError> {
-    if (caller.isAnonymous()) return #err(#anonymous);
-    if (not isAdmin(caller)) return #err(#notAdmin);
-    let rows = List.empty<AdminTrackedRow>();
-    for ((owner, userMap) in tracked.entries()) {
-      for ((canisterId, config) in userMap.entries()) {
-        rows.add({ owner; canisterId; config; latestReading = History.latestOk(readingsFor(canisterId)) });
-      };
-    };
-    #ok(rows.toArray());
-  };
+  // Caps the rows one page request can pull back, bounding the response
+  // payload regardless of what the client asks for.
+  transient let MAX_PAGE_LIMIT : Nat = 200;
 
-  public shared query ({ caller }) func adminListRecentTopUps(
-    limit : Nat
-  ) : async Result.Result<[AdminTopUpRow], AdminError> {
-    if (caller.isAnonymous()) return #err(#anonymous);
-    if (not isAdmin(caller)) return #err(#notAdmin);
-    let rows = List.empty<AdminTopUpRow>();
-    for ((owner, userMap) in topUpHistory.entries()) {
-      for ((canisterId, arr) in userMap.entries()) {
-        for (topUp in arr.vals()) {
-          rows.add({ owner; canisterId; topUp });
+  // Narrow the outer walk when the caller filtered by owner: one submap instead
+  // of the whole fleet. Shared by both paged admin queries.
+  func ownerScope<V>(m : Map.Map<Principal, V>, owner : ?Principal) : Iter.Iter<(Principal, V)> {
+    switch (owner) {
+      case null { m.entries() };
+      case (?p) {
+        switch (m.get(p)) {
+          case null { Iter.empty() };
+          case (?sub) { Iter.singleton((p, sub)) };
         };
       };
     };
-    let all = rows.toArray();
-    // Newest-first across all owners. Stored arrays are already newest-first
-    // per (owner, canister); a merged sort by attemptedAt descending stitches
-    // them into a single timeline.
-    let sorted = all.sort(
+  };
+
+  // Ascending owner principal, then ascending canister principal — `tracked` is
+  // a B-tree, so that order is deterministic and stable between calls, which is
+  // what makes offset paging coherent.
+  public shared query ({ caller }) func adminListTracked(
+    arg : AdminPageArg
+  ) : async Result.Result<AdminTrackedPage, AdminError> {
+    if (caller.isAnonymous()) return #err(#anonymous);
+    if (not isAdmin(caller)) return #err(#notAdmin);
+
+    let filter : AdminPage.Filter = { owner = arg.owner; canisterId = arg.canisterId };
+
+    // Two passes over the same order. The first counts the matched set (the
+    // page-count denominator); the second materialises only the window, because
+    // `latestReading` is a history lookup per row and must not run for rows the
+    // caller will never see.
+    var total : Nat = 0;
+    for ((owner, userMap) in ownerScope(tracked, filter.owner)) {
+      for ((canisterId, _config) in userMap.entries()) {
+        if (AdminPage.matches(filter, owner, canisterId)) { total += 1 };
+      };
+    };
+
+    let w = AdminPage.window(total, arg.offset, arg.limit, MAX_PAGE_LIMIT);
+    if (w.count == 0) return #ok({ rows = []; total });
+
+    let rows = List.empty<AdminTrackedRow>();
+    var seen : Nat = 0;
+    label scan for ((owner, userMap) in ownerScope(tracked, filter.owner)) {
+      for ((canisterId, config) in userMap.entries()) {
+        if (AdminPage.matches(filter, owner, canisterId)) {
+          if (seen >= w.start) {
+            rows.add({
+              owner;
+              canisterId;
+              config;
+              latestReading = History.latestOk(readingsFor(canisterId));
+            });
+          };
+          seen += 1;
+          if (rows.size() >= w.count) break scan;
+        };
+      };
+    };
+    #ok({ rows = rows.toArray(); total });
+  };
+
+  // Newest-first by attemptedAt across the whole matched set. Unlike the tracked
+  // walk this cannot page off the map order, so the matched set is collected and
+  // sorted before the window is cut — the same work the unpaged version did.
+  // Either filter narrows the collection sharply.
+  public shared query ({ caller }) func adminListTopUps(
+    arg : AdminPageArg
+  ) : async Result.Result<AdminTopUpPage, AdminError> {
+    if (caller.isAnonymous()) return #err(#anonymous);
+    if (not isAdmin(caller)) return #err(#notAdmin);
+
+    let filter : AdminPage.Filter = { owner = arg.owner; canisterId = arg.canisterId };
+    let rows = List.empty<AdminTopUpRow>();
+    for ((owner, userMap) in ownerScope(topUpHistory, filter.owner)) {
+      for ((canisterId, arr) in userMap.entries()) {
+        if (AdminPage.matches(filter, owner, canisterId)) {
+          for (topUp in arr.vals()) { rows.add({ owner; canisterId; topUp }) };
+        };
+      };
+    };
+    // Stored arrays are already newest-first per (owner, canister); a merged
+    // sort by attemptedAt descending stitches them into a single timeline.
+    let sorted = rows.toArray().sort(
       func(a, b) {
         if (a.topUp.attemptedAt > b.topUp.attemptedAt) #less else if (a.topUp.attemptedAt < b.topUp.attemptedAt) #greater else #equal;
       }
     );
-    let n = if (sorted.size() < limit) sorted.size() else limit;
-    #ok(sorted.sliceToArray(0, n));
+    let total = sorted.size();
+    let w = AdminPage.window(total, arg.offset, arg.limit, MAX_PAGE_LIMIT);
+    #ok({ rows = sorted.sliceToArray(w.start, w.start + w.count); total });
   };
 
   public shared query ({ caller }) func adminGetTimerInfo() : async Result.Result<AdminTimerInfo, AdminError> {
@@ -5976,8 +6037,8 @@ persistent actor class Unicycle(
         #adminGetServiceFundingInfo : Any;
         #adminGetTimerInfo : Any;
         #adminHarvestLpRewards : Any;
-        #adminListAllTracked : Any;
-        #adminListRecentTopUps : Any;
+        #adminListTracked : Any;
+        #adminListTopUps : Any;
         #adminRemoveCanister : Any;
         #adminListTunables : Any;
         #adminSetPendingHarvestIcp : Any;
