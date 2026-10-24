@@ -102,7 +102,7 @@ npm install -g @icp-sdk/icp-cli @icp-sdk/ic-wasm
     canisters:
       - name: frontend
         recipe:
-          type: "@dfinity/static-site@v0.3.3"   # recommended frontend recipe (certified-assets)
+          type: "@dfinity/static-site@v0.4.0"   # recommended frontend recipe (certified-assets)
           configuration:
             dir: dist
             build:
@@ -112,9 +112,9 @@ npm install -g @icp-sdk/icp-cli @icp-sdk/ic-wasm
 
 11. **Expecting `output_env_file` or `.env` with canister IDs.** dfx writes canister IDs to a `.env` file (`CANISTER_ID_BACKEND=...`) via `output_env_file`. icp-cli does not generate `.env` files. Instead, it injects canister IDs as environment variables (`PUBLIC_CANISTER_ID:<name>`) directly into canisters during `icp deploy`. Frontends read these from the `ic_env` cookie set by the frontend canister (static-site or the legacy asset canister). Remove `output_env_file` from your config and any code that reads `CANISTER_ID_*` from `.env` — frontends use the `ic_env` cookie, and canister code reads the same variables at runtime (see Canister Environment Variables below and Pitfall 22).
 
-12. **Expecting `dfx generate` for TypeScript bindings.** icp-cli does not have a `dfx generate` equivalent. Use `@icp-sdk/bindgen` (>= 0.3.0) with `@icp-sdk/core` (>= 5.0.0 — there is no 0.x or 1.x release) to generate TypeScript bindings from `.did` files at build time. Use `outDir: "./src/bindings"` so imports are clean (e.g., `./bindings/backend`). The `.did` file must exist on disk — either commit it to the repo, or generate it with `icp build` first (recipes auto-generate it when `candid` is not specified). See `references/binding-generation.md` for the full Vite plugin setup.
+12. **Expecting `dfx generate` for TypeScript bindings.** icp-cli does not have a `dfx generate` equivalent. Use `@icp-sdk/bindgen` (>= 0.4.0) with `@icp-sdk/core` pinned to `^6` (the rest of the SDK peers `^6`, so a different major fails to install with `ERESOLVE`) to generate TypeScript bindings from `.did` files at build time. Use `outDir: "./src/bindings"` so imports are clean (e.g., `./bindings/backend`). The `.did` file must exist on disk — either commit it to the repo, or generate it with `icp build` first (recipes auto-generate it when `candid` is not specified). See `references/binding-generation.md` for the full Vite plugin setup.
 
-13. **Passing `{ agent }` to `createActor` from `@icp-sdk/bindgen`.** The old `@dfinity/agent` pattern was `createActor(canisterId, { agent })`. The `@icp-sdk/bindgen` pattern is `createActor(canisterId, { agentOptions: { host, rootKey } })` — the binding creates the agent internally. Passing `{ agent }` to the new API **silently creates an anonymous identity** — no error is thrown, but calls return empty data or access denied. See `references/binding-generation.md` for the correct pattern.
+13. **Porting the `@dfinity/agent` actor setup to `@icp-sdk/bindgen`.** The old `@dfinity/agent` pattern was `createActor(canisterId, { agent })` with `new HttpAgent({ identity, host })`. The `@icp-sdk/bindgen` pattern is `createActor(canisterId, { agentOptions: { identity, rootKey } })` — the binding creates the agent internally, and `host` stays unset in browser code. A pre-built `{ agent }` still works, but `new HttpAgent()` is deprecated. See `references/binding-generation.md` for the correct pattern and for when `host` must be set.
 
 14. **Mixing canister-level fields across config styles.** When using a recipe, the only valid canister-level fields are `name`, `recipe`, `sync`, `settings`, and `init_args`. Fields like `candid`, `build`, or `wasm` are **not** valid at canister level alongside a recipe — recipe-specific options go inside `recipe.configuration`. When using bare `build` (no recipe), valid canister-level fields are `name`, `build`, `sync`, `settings`, and `init_args`. The field `init_arg_file` does not exist — use `init_args.path` instead (e.g., `init_args: { path: ./args.bin, format: bin }`). For the authoritative field reference, consult the [icp-cli configuration reference](https://cli.internetcomputer.org/1.2/reference/configuration.md).
     ```yaml
@@ -178,7 +178,7 @@ npm install -g @icp-sdk/icp-cli @icp-sdk/ic-wasm
     ```bash
     icp network stop --project-root-override /path/to/other-project
     ```
-    To run both networks at once instead of stopping one — e.g. parallel git worktrees — set `gateway.port: 0` so each gets a free port. See "Parallel local networks (git worktrees)" under How It Works.
+    To run both networks at once instead of stopping one — e.g. parallel git worktrees — set `gateway.port: 0` so each gets a free port. See "Parallel agents and worktrees" under How It Works.
 
     **Scenario B — a non-icp service holds the port.** Configure an alternate port in `icp.yaml` and read the actual URLs dynamically via `icp network status --json` rather than hardcoding localhost:8000:
     ```yaml
@@ -211,6 +211,7 @@ npm install -g @icp-sdk/icp-cli @icp-sdk/ic-wasm
     icp cycles balance -n ic   # check cycles balance on mainnet
     icp identity account-id    # get account ID to fund if needed
     ```
+    With a card and no ICP, `icp cycles buy --amount <usd> -n ic` (or `--cycles <n>` for the amount the deploy needs; see "Funding an identity for mainnet" below for the estimate) buys cycles for the identity itself through CyclePay's on-chain gateway: the agent creates the order, the human pays on the link it prints, and the cycles land on the identity's cycles-ledger account, where `icp deploy -e ic` spends from. Load the `buy-cycles` skill for the flow, the agent flags (`--yes --no-open --json`) and the order states.
 
 21. **Over-specifying (or wrongly omitting) `package` in the Rust recipe.** As of `@dfinity/rust@v3.3.0` the `package` config is **optional** and defaults to the canister `name` in `icp.yaml`. By convention, keep the canister `name` equal to the `[package] name` in `Cargo.toml` and omit `package` entirely:
     ```yaml
@@ -251,7 +252,7 @@ Source Code → [Build] → WASM → [Deploy] → Running Canister → [Sync] �
 `icp deploy` runs all three phases in sequence:
 1. **Build** — Compile canisters to WASM (via recipes or explicit build steps)
 2. **Deploy** — Create canisters (if new), apply settings, install WASM
-3. **Sync** — Post-deployment operations via `script` or `plugin` steps (e.g., uploading assets). Asset uploading is not built into the CLI: a frontend recipe supplies a `plugin` sync step that uploads the `dir` contents — the recommended `@dfinity/static-site@v0.3.3` (certified-assets) or the legacy `@dfinity/asset-canister@v2.2.1`. The legacy built-in `type: assets` step is removed in icp-cli 0.3.0 — see the `static-site` skill.
+3. **Sync** — Post-deployment operations via `script` or `plugin` steps (e.g., uploading assets). Asset uploading is not built into the CLI: a frontend recipe supplies a `plugin` sync step that uploads the `dir` contents — the recommended `@dfinity/static-site@v0.4.0` (certified-assets) or the legacy `@dfinity/asset-canister@v2.2.1`. The legacy built-in `type: assets` step is removed in icp-cli 0.3.0 — see the `static-site` skill.
 
 Run phases separately for more control:
 ```bash
@@ -291,7 +292,9 @@ environments:
         freezing_threshold: 7776000
 ```
 
-### Parallel local networks (git worktrees)
+### Parallel agents and worktrees
+
+#### Isolating the gateway port
 
 Local networks are project-local — keyed by project root (Pitfall 9). Separate git worktrees of the same repo are separate project roots, so each worktree can run its own independent local network. This lets multiple agents or branches build and deploy in parallel without interfering. The only obstacle is the gateway port: every worktree defaults to `8000`, so the second `icp network start` fails with a port conflict.
 
@@ -317,6 +320,27 @@ icp network status --json | jq -r '.gateway_url'   # http://localhost:58157/
 
 Never hardcode `localhost:8000` when using `port: 0` — the port changes on every start, so read `gateway_url` (or `api_url`) from `icp network status --json` each time. To target a specific worktree's network from outside its directory, pass the global `--project-root-override <path>` flag (e.g. `icp network status --json --project-root-override /path/to/worktree`).
 
+#### Isolating global CLI state (`ICP_HOME`)
+
+Project-local networks isolate *per-project* state only. Identities, settings, and the downloaded package cache are **global** — one directory per OS user, at `~/.local/share/icp-cli/` (Linux), `~/Library/Application Support/org.dfinity.icp-cli/` (macOS), or `%APPDATA%\icp-cli\data\` (Windows). Each of `identity/`, `settings/`, and `pkg/` inside it is guarded by a blocking advisory lock (`.lock`), so concurrent `icp` invocations touching the same one **serialize** — they wait for the lock, they do not fail. Several agents building at once contend on the package cache lock while recipes or the network launcher download.
+
+`ICP_HOME` overrides that directory, giving each agent its own copy:
+
+```bash
+export ICP_HOME=/path/to/worktree/.icp-home
+icp identity new dev --storage plaintext
+icp deploy
+```
+
+Caveats, in the order they bite:
+
+- **The OS keyring is still shared.** Keyring entries are keyed by service `icp-cli` plus the identity name — `ICP_HOME` is not part of the key. Two isolated homes that each run `icp identity new dev` (keyring is the default storage) write the same entry and overwrite one another. Pass `--storage plaintext` so the key lands at `$ICP_HOME/identity/keys/<name>.pem` and the isolation is real. The same applies to `icp identity import` and `icp identity link web`, whose session key also defaults to the keyring. Plaintext keys are for throwaway local and CI identities only — never for an identity that controls mainnet canisters or holds value (Pitfall 20).
+- **A fresh home is empty.** No identities, no settings, no cache. The default identity is anonymous, which managed local networks seed automatically but which is unusable on mainnet.
+- **The package cache is re-downloaded per home.** `pkg/` holds the network launcher and every recipe, and reaches hundreds of MB. Seed a new home by copying a warm `pkg/` into it, or point all homes at one shared launcher binary with `ICP_CLI_NETWORK_LAUNCHER_PATH=/path/to/icp-cli-network-launcher`.
+- **`ICP_HOME` must be set for every `icp` invocation** in that agent's session, not just the first. A command that misses it silently falls back to the shared default home and a different default identity.
+
+Reach for this only when agents actually contend. Separate worktrees that share one identity set and tolerate serialized cache access do not need it.
+
 ### Install Modes
 
 ```bash
@@ -327,34 +351,13 @@ icp deploy --mode reinstall   # Clear all state (dangerous)
 
 ### Bundling a project into an `.icp` package (experimental)
 
-`icp project bundle` (icp-cli >= 0.3.0) packages a project into a self-contained deployable archive. **This is an experimental feature, intentionally hidden from help output** — `icp --help` and `icp project --help` do not list it, but the command exists and works. Do not conclude it doesn't exist because help omits it, and do not suggest it proactively — use it only when the user explicitly asks to bundle an app or produce an `.icp` package.
+`icp project bundle` packages a project into a self-contained deployable archive (icp-cli >= 0.3.0). **This is an experimental feature, intentionally hidden from help output** — `icp --help` and `icp project --help` do not list it, but the command exists and works. Do not conclude it doesn't exist because help omits it, and do not suggest it proactively — use it only when the user explicitly asks to bundle an app or produce an `.icp` package.
 
 ```bash
-icp project bundle --output my-app.icp
+icp project bundle --output my-app.icp      # gzipped tar; --output accepts any path
 ```
 
-The output is a gzipped tar archive; `--output` accepts any path (`my-app.icp` and `bundle.tar.gz` are both common). The bundle contains the built WASMs and a rewritten `icp.yaml`:
-
-- All canisters are built first; each canister's build steps are replaced with a prebuilt step referencing the bundled WASM (`canisters/<name>.wasm`), pinned by sha256.
-- Plugin sync steps (e.g. the asset canister's upload plugin) are preserved — the plugin WASM and its `dirs`/`files` inputs are copied into the archive.
-- Network and environment manifests referenced by path are inlined; `init_args` files are copied into the archive.
-- An optional `icp_appmanifest.yaml` (app metadata) is included, with its `screenshots` paths relocated into the archive.
-
-To deploy from a bundle, extract it and run `icp deploy` from the extracted directory — no build toolchain (Rust, mops, npm) is required because every build step is prebuilt:
-
-```bash
-mkdir app && tar -xzf my-app.icp -C app
-cd app && icp deploy -e <environment>
-```
-
-An `.icp` package can also be uploaded to a Caffeine cloud engine via the console's App Center ("Upload a custom app") — see the `deploy-to-cloud-engine` skill.
-
-Bundling fails when:
-
-- A canister has a `script` sync step — only `plugin` sync steps can be replayed from a bundle (`canister 'X' has a script sync step, which is not supported in bundles`).
-- Any synced directory, plugin file, `init_args` file, or screenshot resolves outside the project directory.
-- The `--output` path is inside a directory the bundle would sync (the partial archive would include itself).
-- A managed network defines a bind mount with an absolute host path — bundles require relative paths for portability.
+For how to deploy from a bundle, what the archive contains, the conditions that make bundling fail, and uploading a package to a Caffeine cloud engine, see `references/bundling.md`.
 
 ## Configuration
 
@@ -401,7 +404,7 @@ The canister name (`backend`) must exactly match between `icp.yaml` and `mops.to
 canisters:
   - name: frontend
     recipe:
-      type: "@dfinity/static-site@v0.3.3"
+      type: "@dfinity/static-site@v0.4.0"
       configuration:
         dir: dist
         build:
@@ -439,7 +442,7 @@ canisters:
 |--------|------------|-----------------|-----------------|
 | Rust | `@dfinity/rust@v3.3.0` | — | `package` (defaults to canister name), `candid`, `locked`, `shrink`, `compress`, `metadata` |
 | Motoko | `@dfinity/motoko@v5.0.0` | — | `shrink`, `compress`, `metadata` |
-| Static site (frontend) | `@dfinity/static-site@v0.3.3` | `dir` | `build`, `presync`, `metadata` |
+| Static site (frontend) | `@dfinity/static-site@v0.4.0` | `dir` | `build`, `presync`, `metadata` |
 | Asset (legacy frontend) | `@dfinity/asset-canister@v2.2.1` | `dir` | `build`, `version` |
 | Prebuilt | `@dfinity/prebuilt@v2.1.0` | `path` | `sha256`, `shrink`, `compress`, `metadata` |
 
@@ -475,6 +478,18 @@ Two specialized skills cover `icp identity link web`. Load the right one for the
 - `deploy-to-cloud-engine` — link the CLI to a cloud engine console with `--auth <console-origin>`, then deploy to the engine's subnet
 - `agent-web-identity` — obtain a delegation for an app-specific principal with `--app <domain>`, then make canister calls as the user
 
+### Funding an identity for mainnet
+
+A new identity has neither ICP nor cycles. `icp deploy -e ic` then fails with `Insufficient cycles. Requested: <n> cycles, available balance: 0 cycles.` (or `insufficient liquid cycles balance` from the cycles ledger): the deploying identity's cycles-ledger balance on mainnet is empty. The CLI does not estimate or warn beforehand, so do it yourself before the deploy, not after the failure:
+
+1. **Count the canisters still to create.** `icp deploy` creates every canister of the environment that has no id in `.icp/data/mappings/<env>.ids.json` (a `name: id` map; absent before the first deploy, so then it is all of them). `icp deploy --no-create -e ic` lists them without touching the network: it builds, then refuses with `the following canisters do not exist: ...`.
+2. **Estimate.** Each creation takes the `--cycles` amount (default 2T; suffixes `k`/`m`/`b`/`t`) plus the cycles-ledger fee of 100M out of the identity's balance, so N canisters need `N × (2T + 100M)`. The network's creation fee (500B on a 13-node subnet) and the install itself come out of each canister's 2T, not the identity's balance; add a margin of about 10% so a top-up is possible afterwards.
+3. **Compare** with `icp cycles balance -n ic --identity "$ID"` for the identity that will deploy (Pitfall 20; `-q` prints the bare number).
+4. **If short, do not guess: tell the human the gap and offer both ways to close it.**
+   - With ICP (`icp token balance -n ic` shows enough): `icp cycles mint --cycles <gap> -n ic` converts just that much (see `cycles-management`).
+   - With a card and no ICP: `icp cycles buy --cycles <gap> -n ic --identity "$ID" --no-open --yes --json` pays the least that buys the gap; load the `buy-cycles` skill for the flow, the link hand-off and the order states. The human pays; the agent waits for `icp cycles balance -n ic` to reach the estimate.
+5. **Deploy** as the same identity: `icp deploy -e ic --identity "$ID"`.
+
 ## Additional References
 
 For the complete CLI and configuration schema, consult the [icp-cli documentation index](https://cli.internetcomputer.org/llms.txt).
@@ -482,6 +497,7 @@ For the complete CLI and configuration schema, consult the [icp-cli documentatio
 For detailed guides on specific topics, consult these reference files when needed:
 
 - **`references/binding-generation.md`** — TypeScript binding generation with `@icp-sdk/bindgen` (Vite plugin, CLI, actor setup)
+- **`references/bundling.md`** — `icp project bundle` in full: archive contents, the four conditions that make bundling fail, and uploading an `.icp` package to a Caffeine cloud engine
 - **`references/canister-env-vars.md`** — reading `PUBLIC_CANISTER_ID:<name>` from canister code at runtime (Motoko/Rust examples, lazy-read pattern)
 - **`references/dev-server.md`** — Vite dev server configuration to simulate the `ic_env` cookie locally. Important: wrap `getDevServerConfig()` in a `command === "serve"` guard so it only runs during `vite dev`, not `vite build`.
 - **`references/dfx-migration.md`** — Complete dfx → icp migration guide (command mapping, config mapping, identity/canister ID migration, frontend package migration, post-migration verification checklist)

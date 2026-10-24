@@ -1,6 +1,6 @@
 ---
 name: internet-identity
-description: "Integrate Internet Identity authentication. Covers passkey and OpenID sign-in flows, delegation handling, and principal-per-app isolation. Use when adding sign-in, login, auth, passkeys, or Internet Identity to a frontend or canister. Do NOT use for wallet integration or ICRC signer flows — use wallet-integration instead."
+description: "Integrate Internet Identity authentication. Covers passkey, OpenID (Google, Apple, Microsoft), and organization SSO sign-in with @icp-sdk/auth, the SSO domain check (getSsoStatus), identity attributes (verified email, name) and their backend verification, sessions shared across subdomains, alternative origins, and the /.well-known/ii-app-metadata document. Use when adding sign-in, login, auth, passkeys, SSO, or Internet Identity to a frontend or canister. Do NOT use for wallet integration or ICRC signer flows (use wallet-integration) or for an agent or CLI signing in as a user (use agent-web-identity)."
 license: Apache-2.0
 compatibility: "icp-cli >= 0.2.4, Node.js >= 22, moc >= 1.6.0"
 metadata:
@@ -12,60 +12,89 @@ metadata:
 
 ## What This Is
 
-Internet Identity (II) is the Internet Computer's native authentication system. Users authenticate into II-powered apps either with passkeys stored in their devices or through OpenID accounts (e.g., Google, Apple, Microsoft) -- no usernames or passwords required. Each user gets a unique principal per app, preventing cross-app tracking.
+Internet Identity (II) is the Internet Computer's native authentication system. Users sign in to II-powered apps with passkeys, with an OpenID account (Google, Apple, Microsoft), or through their organization's own SSO; no usernames or passwords. Each user gets a unique principal per app origin, preventing cross-app tracking.
+
+Reference material for this skill lives in `references/`:
+
+- `references/shared-sessions.md`: sharing one sign-in across sibling subdomains, end to end.
+- `references/app-metadata.md`: every validation rule for `/.well-known/ii-app-metadata`.
+- `references/enterprise-sso.md`: the organization's side of SSO (OIDC client, discovery file, limits, caching).
+- `references/rust-identity-attributes.md`: the Rust backend for identity attributes, with the `identity-attributes` crate.
+- `references/older-api.md`: how `@icp-sdk/auth` 10.x and older differ.
 
 ## Prerequisites
 
-- `@icp-sdk/auth` (>= 7.0.0), `@icp-sdk/core` (>= 5.3.0) (`AttributesIdentity` was added in core v5.3.0)
-- For the Motoko backend example: `mo:identity-attributes` >= 0.4.0 (mops) — the mixin that injects the two sign-in methods and verifies the bundle for you. It pulls in `mo:core` >= 2.5.0 and requires `moc` >= 1.6.0 for the `include` mixin.
+- `@icp-sdk/auth@^11` with `@icp-sdk/core@^6`. **Pin both majors together.** auth 11 and 10 peer `@icp-sdk/core@^6`; auth 9 peers `^5`.
+- For the Motoko backend: `mo:identity-attributes` >= 0.4.0 (mops), the mixin that injects the two sign-in methods and verifies the attribute bundle. It pulls in `mo:core` >= 2.5.0 and requires `moc` >= 1.6.0 for `include`.
 
 ## Canister IDs
 
 | Canister | ID | URL | Purpose |
-|----------|------------|-----|---------|
-| Internet Identity (backend) | `rdmx6-jaaaa-aaaaa-aaadq-cai` |  | Manages user keys and authentication logic |
-| Internet Identity (frontend) | `uqzsh-gqaaa-aaaaq-qaada-cai` | `https://id.ai` | Serves the II web app; identity provider URL points here |
+|----------|----|-----|---------|
+| Internet Identity (backend) | `rdmx6-jaaaa-aaaaa-aaadq-cai` | | Mints delegations, signs attribute bundles |
+| Internet Identity (frontend) | `uqzsh-gqaaa-aaaaq-qaada-cai` | `https://id.ai` | Serves the sign-in UI; `authorizeUrl` points here |
+
+Both IDs are identical on mainnet and on a local network. Hardcode them.
 
 ## Mistakes That Break Your Build
 
-1. **Using the wrong II URL for the environment.** The identity provider URL must point to the **frontend** canister (`uqzsh-gqaaa-aaaaq-qaada-cai`), not the backend. Mainnet uses `https://id.ai/authorize`. Local-only II (when `ii: true` is set in `icp.yaml`) uses `http://id.ai.localhost:8000/authorize`. Both canister IDs are well-known and identical on mainnet and local replicas — hardcode them rather than doing a dynamic lookup.
+1. **Wrong II URL for the environment.** `authorizeUrl` points at the **frontend** canister: `https://id.ai/authorize` on mainnet, `http://id.ai.localhost:8000/authorize` for a local II (`ii: true`). The URL is used verbatim, so include `/authorize`: `https://id.ai` opens the II home page and never returns a delegation.
 
-2. **Forgetting `/authorize` in the `identityProvider` URL.** In `@icp-sdk/auth` 7.x the URL is used verbatim; the client does **not** append `/authorize` for you (it did in 5.x). Passing `https://id.ai` opens the II home page in the popup and never returns a delegation — the login button appears to do nothing. Always include the `/authorize` path.
+2. **Passing `identityProvider` as a string, or half of it.** It is an object, `{ authorizeUrl, canisterId }`, both required together; a string or `URL` throws a `TypeError`. Omit the option entirely to get mainnet II, which is what most apps want.
 
-3. **Setting delegation expiry too long.** Maximum delegation expiry is 30 days (2_592_000_000_000_000 nanoseconds). Longer values are silently clamped, which causes confusing session behavior. Use 8 hours for normal apps, 30 days maximum for "remember me" flows.
+3. **Top-level `await` in frontend code.** Vite 6 and earlier target `es2020`-era browsers by default, which have no top-level await, so the build fails; Vite 7 allows it. Wrap the setup in an `async function init()` (or a framework lifecycle hook). Code written that way builds on every version. Do NOT change `build.target` to `esnext` to make it compile.
 
-4. **Not awaiting `signIn()` or skipping the `try`/`catch`.** `authClient.signIn()` returns a promise that rejects when the user closes the popup or authentication fails. Without `await` and a `catch`, those failures are silently swallowed.
+4. **Treating `maxTimeToLive` as the lifetime of the signing key.** It bounds the **session** at II, and `maxTimeToIdle` ends a session nobody uses; the delegation your calls are signed with is short-lived and replaced by the client. Leave both unset unless the app has its own policy: II applies seven days idle and thirty days in total.
 
-5. **Using `shouldFetchRootKey` or `fetchRootKey()` instead of the `ic_env` cookie.** The `ic_env` cookie (set by the frontend canister or the Vite dev server) already contains the root key as `IC_ROOT_KEY`. Pass it via the `rootKey` option to `HttpAgent.create()` — this works in both local and production environments without environment branching. See the icp-cli skill's `references/binding-generation.md` for the pattern. Never call `fetchRootKey()` — it fetches the root key from the replica at runtime, which lets a man-in-the-middle substitute a fake key on mainnet.
+5. **Not awaiting `signIn()` or skipping the `try`/`catch`.** `signIn()` rejects when the user closes the popup or authentication fails.
 
-6. **Getting `2vxsx-fae` as the principal after sign-in.** That is the anonymous principal -- it means authentication silently failed. Common causes: wrong `identityProvider` URL passed to the `AuthClient` constructor (especially missing `/authorize`), an unhandled rejection from `signIn()`, or reading `getIdentity()` before `signIn()` resolved.
+6. **`shouldFetchRootKey` or `fetchRootKey()` in browser code.** The `ic_env` cookie (set by the frontend canister or the Vite dev server) carries the root key as `IC_ROOT_KEY`: pass it as `rootKey` to `HttpAgent.create()` and leave `host` unset. Fetching the root key at runtime lets a man-in-the-middle substitute a fake one on mainnet.
 
-7. **Passing principal as string to backend.** The `AuthClient` gives you an `Identity` object. Backend canister methods receive the caller principal automatically via the IC protocol -- you do not pass it as a function argument. The caller principal is available on the backend via `shared(msg) { msg.caller }` in Motoko or `ic_cdk::api::msg_caller()` in Rust. For backend access control patterns, see the **canister-security** skill.
+7. **Getting `2vxsx-fae` as the principal.** That is the anonymous principal: authentication silently failed. Usual causes: a wrong `authorizeUrl` (especially missing `/authorize`), an unhandled `signIn()` rejection, or reading the identity before `signIn()` resolved. `getIdentity()` throws `SessionNotHeldError` (not an anonymous identity) when a sign-in exists that this origin holds no credential for.
 
-8. **Adding `derivationOrigin` or `ii-alternative-origins` to handle the official gateway domains (`ic0.app`, `icp0.io`, `icp.net`).** Internet Identity canonicalizes all three official canister gateway domains to one form during delegation (`icp.net` is the current default for new frontend canisters, replacing `icp0.io`), so a canister served at any of them produces the same principal. Do not add `derivationOrigin` or `ii-alternative-origins` configuration to handle this — it will break authentication. If a user reports getting a different principal, the cause is almost certainly a different passkey or device, not the domain. (A genuine second origin — a custom domain — is a different situation and *does* need this configuration: see "Serving an app at more than one origin".)
+8. **Passing the principal as an argument.** The backend reads the caller from the IC protocol: `msg.caller` in Motoko, `ic_cdk::api::msg_caller()` in Rust. For access-control patterns see the **canister-security** skill.
 
-9. **Generating the attribute nonce on the frontend.** The nonce passed to `requestAttributes` MUST come from a backend canister call. A frontend-generated nonce defeats replay protection: the canister cannot verify that the bundle's `implicit:nonce` is one it actually issued. Have the backend mint and return the nonce from `_internet_identity_sign_in_start` (the `mo:identity-attributes` mixin provides it in Motoko; you write it in Rust), and check it against the bundle's implicit fields when the user calls `_internet_identity_sign_in_finish`.
+9. **Adding `derivationOrigin` or `ii-alternative-origins` for the gateway domains.** II canonicalizes `ic0.app`, `icp0.io`, and `icp.net` to one form, so a canister served at any of them gets the same principal. Adding the configuration for that breaks authentication. A different principal there means a different passkey or device. A genuine second origin (a custom domain) does need it: see "Serving an app at more than one origin".
 
-10. **Reading attribute data without verifying the signer.** The IC verifies the signature, not the identity of the signer — any canister can produce a valid bundle. The trusted signer is `rdmx6-jaaaa-aaaaa-aaadq-cai` (Internet Identity). The check looks different per language:
-    - **Motoko**: use the `mo:identity-attributes` mixin. `include IdentityAttributes({ onVerified })` verifies the signer, origin, nonce, and freshness for you and runs `onVerified` only on a bundle that passes — configure `trusted_attribute_signers` and `frontend_origins` in `icp.yaml` (see "Backend: Reading Identity Attributes"). Don't hand-roll the ICRC-3 decode or the signer check on top of `mo:core/CallerAttributes` unless you need behavior the library doesn't cover.
-    - **Rust**: there is no CDK wrapper yet. Always check `msg_caller_info_signer()` against the trusted issuer principal before reading `msg_caller_info_data()`. Skipping this lets an attacker canister forge attributes like `email = "admin@you.com"`.
+10. **Generating the attribute nonce on the frontend.** The nonce passed to `requestAttributes` MUST come from the backend (`_internet_identity_sign_in_start`), or the canister cannot check that the bundle's `implicit:nonce` is one it issued, and replay protection is gone.
 
-11. **Substituting `{tid}` in the Microsoft scoped-key prefix.** The `microsoft` OpenID provider URL is the literal string `https://login.microsoftonline.com/{tid}/v2.0` — `{tid}` is part of the URL, not a tenant-ID placeholder you fill in. Bundle keys returned by `scopedKeys({ openIdProvider: 'microsoft' })` look like `openid:https://login.microsoftonline.com/{tid}/v2.0:email` exactly, and the backend must look up that literal key. Replacing `{tid}` with a tenant GUID will silently miss every attribute lookup.
+11. **Reading attribute data without verifying the signer.** The IC verifies the signature, not who signed: any canister can produce a valid bundle. The trusted signer is `rdmx6-jaaaa-aaaaa-aaadq-cai`. Use the `identity-attributes` library (the `mo:identity-attributes` mixin in Motoko, the `#[identity_attributes]` attribute in Rust) with `trusted_attribute_signers` and `frontend_origins` configured. Hand-written Rust must check `msg_caller_info_signer()` before reading `msg_caller_info_data()`, or an attacker canister can forge `email = "admin@you.com"`.
 
-12. **Treating `email` as verified.** `email` and `verified_email` are distinct keys.
-    - `email` is the raw email string from the user's II-linked account. II does not check it. Treat it as user-supplied input.
-    - `verified_email` is the same email as `email`, but only present when the source OpenID provider (e.g., Google) marked it as verified and II surfaced that signal through.
-    Use `verified_email` for any access gating (admin allowlists, capability checks). Use `email` only for soft uses like contact info or mailing lists. Request both for fallback behaviour: both are returned with the same value when the source provider marked the email as verified, only `email` when it didn't.
+12. **Substituting `{tid}` in the Microsoft scoped-key prefix.** The `microsoft` provider URL is the literal `https://login.microsoftonline.com/{tid}/v2.0`; keys look like `openid:https://login.microsoftonline.com/{tid}/v2.0:email` exactly. Filling in a tenant ID misses every lookup.
+
+13. **Treating `email` as verified.** `email` is the raw address from the user's II-linked account; II does not check it, so treat it as user input. `verified_email` is present only when II established that the user controls the address: either an OpenID provider (e.g. Google) marked it verified, or the user linked and verified that email with II directly. Gate access on `verified_email` only. There is **no `verified_email` under `sso:`**: an organization's SSO cannot produce one; its `sso:<domain>:email` is asserted by that organization's own provider, so trust it only for domains you list.
+
+14. **Sharing a cookie domain without a shared `derivationOrigin`.** Subdomains only share a sign-in when they share a principal. Without one derivation origin authorized for all of them, the shared record names an account the reading origin can never hold, and `/reauth` bounces the user forever. See `references/shared-sessions.md`.
+
+15. **A silent re-issue without `hint`, on the default transport, or to an undeclared callback.** `prompt: 'none'` without `hint` fails with `InteractionRequiredError` (`reason` `account_selection_required`) when II holds more than one session. It runs on page load with no user gesture, so it needs `transport: 'redirect'` on a route of its own, declared in the origin's `/.well-known/ii-auth-callbacks`, or the redirect never comes back.
+
+16. **Serving `/.well-known/ii-app-metadata` on the wrong origin, without CORS, or with one bad field.** II reads it from the derivation origin (when set) or the request origin, the document and the logo both need CORS, and one invalid field invalidates the whole document. See `references/app-metadata.md`.
+
+17. **Installing majors that do not pair.** auth 11 peers `@icp-sdk/core@^6`; pinning core to `^5` out of habit gives:
+
+    ```text
+    npm error ERESOLVE unable to resolve dependency tree
+    npm error Found: @icp-sdk/core@5.4.0
+    npm error peer @icp-sdk/core@"^6" from @icp-sdk/auth@11.0.0
+    ```
+
+    Do not clear it with `--legacy-peer-deps` or `--force`. Pin `@icp-sdk/auth@^11` with `@icp-sdk/core@^6`, or stay on `@icp-sdk/auth@^9` if something else holds you on core 5.
+
+18. **Signing in against a local II without `agentOptions`.** The client mints delegations by calling the II canister through an agent that verifies against the mainnet root key by default. With a local II the ceremony completes and the mint then fails with `TrustError: Certificate verification error` (`"Invalid signature"`). Pass `agentOptions: { rootKey }` from the `ic_env` cookie and leave `host` unset. A local II from an older network launcher lacks the minting methods: run `icp network update` and restart the network.
+
+19. **Scheduling a logout from the delegation's expiration.** The delegation `getIdentity()` signs with is short-lived and replaced as it ages, so a timer from `identity.getDelegation()`'s expiration signs the user out after minutes. The session's end arrives as an `expired` status: subscribe, and leave the signed-in view when `isAuthenticated()` turns false.
+
+20. **Checking an SSO domain from the browser.** Do not `fetch('https://<domain>/.well-known/ii-openid-configuration')` and do not look for `isValidSsoDomain` (removed in 11.x). Build the client with `ssoDomain` and read `getSsoStatus()`: II checks the domain against the same rules it signs in with, and the organization needs no CORS header.
+
+21. **Awaiting the SSO check before `signIn()`, or wrapping the constructor in `try`/`catch` for the domain.** `signIn()` must be called synchronously in the click handler, or Safari blocks the popup. It proceeds in every SSO state, `invalid` included (II's own screens show progress and errors). In every state it rejects when the user closes the popup or authentication fails, so attach a rejection handler. The constructor never throws for a malformed domain: it reports `invalid`.
+
+22. **Changing `ssoDomain` or `openIdProvider` on an existing client.** Both are constructor-only, like every other option; there is no setter and no per-`signIn()` override. For a new domain, build a new client and `dispose()` the superseded one.
 
 ## Using II during local development
 
-**Default: use mainnet II from your local network.** Starting with `icp-cli >= 0.2.4`, the local network (pocket-ic, launched by `icp-cli-network-launcher`) is configured to trust the mainnet subnet's BLS signatures. Delegations signed by `https://id.ai` are accepted by your local replica, so both the sign-in flow *and* authenticated calls to a locally-deployed backend just work — no extra config in `icp.yaml`, no local II canister to manage, and the UI is the real one your users will see.
+**Default: use mainnet II from the local network.** With `icp-cli >= 0.2.4` the local network trusts the mainnet subnet's signatures, so delegations from `https://id.ai` work against a locally deployed backend. Construct the client with no `identityProvider`.
 
-Point your frontend at `https://id.ai/authorize` unconditionally and you're done.
-
-### Fallback: deploy II locally
-
-Only use this if you need fully-offline dev or want to test against a specific II build. Add `ii: true` to the local network in your `icp.yaml`:
+**Fallback: a local II,** only for fully offline development or a specific II build. Add `ii: true` to the local network in `icp.yaml`:
 
 ```yaml
 networks:
@@ -74,190 +103,202 @@ networks:
     ii: true
 ```
 
-This deploys the II canisters automatically when the local network is started. The II frontend will be available at `http://id.ai.localhost:8000`, and the `identityProvider` URL becomes `http://id.ai.localhost:8000/authorize`. No canister entry is needed in your project — II is not part of your project's canisters. For the full `icp.yaml` canister configuration, see the **icp-cli** and **static-site** skills.
+II is then served at `http://id.ai.localhost:8000`, with the same canister IDs. No canister entry is needed in your project. Pass the local root key:
 
-### Frontend: Vanilla JavaScript/TypeScript Sign-In Flow
+```javascript
+const authClient = new AuthClient({
+  identityProvider: {
+    authorizeUrl: "http://id.ai.localhost:8000/authorize",
+    canisterId: "rdmx6-jaaaa-aaaaa-aaadq-cai",
+  },
+  agentOptions: { rootKey: canisterEnv?.IC_ROOT_KEY },
+});
+```
 
-This is framework-agnostic. Adapt the DOM manipulation to your framework.
+## Frontend: Sign-In Flow
+
+Framework-agnostic; adapt the DOM parts.
 
 ```javascript
 import { AuthClient } from "@icp-sdk/auth/client";
 import { HttpAgent, Actor } from "@icp-sdk/core/agent";
 import { safeGetCanisterEnv } from "@icp-sdk/core/agent/canister-env";
 
-// Read the ic_env cookie (set by the frontend canister or Vite dev server).
-// Contains the root key and canister IDs — works in both local and production.
+// The ic_env cookie carries the root key and canister IDs, locally and on mainnet.
 const canisterEnv = safeGetCanisterEnv();
 
-// Construct once — identityProvider (and optionally derivationOrigin or
-// openIdProvider for one-click sign-in: 'google' | 'apple' | 'microsoft')
-// are configured at construction time, not per sign-in. Always include the
-// `/authorize` path — the client uses the URL verbatim in 7.x.
-//
-// Use mainnet II even from local dev: pocket-ic (icp-cli >= 0.2.4) trusts
-// mainnet subnet signatures. Override to http://id.ai.localhost:8000/authorize
-// only if you have `ii: true` in icp.yaml and want fully-offline dev.
-const authClient = new AuthClient({
-  identityProvider: "https://id.ai/authorize",
-});
+// Mainnet II is the default. derivationOrigin, openIdProvider, ssoDomain,
+// stateStorage, transport, prompt, and hint are also constructor options.
+const authClient = new AuthClient();
 
-// Sign in: signIn() returns the new Identity directly and rejects if the user
-// closes the popup or authentication fails.
 async function signIn() {
   try {
-    const identity = await authClient.signIn({
-      maxTimeToLive: BigInt(8) * BigInt(3_600_000_000_000), // 8 hours in nanoseconds
-    });
-    console.log("Signed in as:", identity.getPrincipal().toText());
-    return identity;
+    // Optional session bounds: signIn({ maxTimeToIdle, maxTimeToLive }), in ns.
+    return await authClient.signIn();
   } catch (error) {
     console.error("Sign-in failed:", error);
     throw error;
   }
 }
 
-// Sign out
+// Ends the session at II: every tab of this origin is signed out.
 async function signOut() {
   await authClient.signOut();
-  // Optionally reload or reset UI state
 }
 
-// Create an authenticated agent and actor.
-// Uses rootKey from the ic_env cookie — no shouldFetchRootKey or environment branching needed.
+// No host: the default resolves correctly locally, on mainnet, and on custom domains.
 async function createAuthenticatedActor(identity, canisterId, idlFactory) {
-  const agent = await HttpAgent.create({
-    identity,
-    host: window.location.origin,
-    rootKey: canisterEnv?.IC_ROOT_KEY,
-  });
-
+  const agent = await HttpAgent.create({ identity, rootKey: canisterEnv?.IC_ROOT_KEY });
   return Actor.createActor(idlFactory, { agent, canisterId });
 }
 
-// Initialization — wraps async setup in a function so this code works with
-// any bundler target (Vite defaults to es2020 which lacks top-level await).
+// Wrapped in a function: Vite 6 and earlier reject top-level await by default.
 async function init() {
   // isAuthenticated() is sync; getIdentity() is async.
   if (authClient.isAuthenticated()) {
     const identity = await authClient.getIdentity();
     const actor = await createAuthenticatedActor(identity, canisterId, idlFactory);
-    // Use actor to call backend methods
   }
+
+  // getStatus(): 'signed-in' | 'signed-in-elsewhere' | 'expired' | 'signed-out'.
+  // subscribe() fires on any change, including in another tab.
+  authClient.subscribe(() => render(authClient.getStatus()));
 }
 
 init();
 ```
 
-### Serving an app at more than one origin
+**Lifecycle.** One client for the page, or one per component: both read and write the same sign-in. A client a view owns is disposed with it: `dispose()` releases its listeners, subscription, and scheduled refresh, and is **not** a sign-out.
 
-II derives a principal per **origin**, so `https://<canister-id>.icp.net` and `https://shop.example.com` are two different users to the same person. To keep one account per person, pick **one** origin as the derivation origin and list the others as alternative origins.
+## One-click sign-in
 
-Pick the **canister address** as the derivation origin. Custom domains can be changed or dropped; the canister address cannot.
+`openIdProvider` (`'google'`, `'apple'`, `'microsoft'`) or `ssoDomain` (an organization's domain) skips II's method screen. They are mutually exclusive (a type error, and a throw at construction) and constructor-only.
 
-**1. The alternative origin passes `derivationOrigin`.** The primary origin does *not* — it is only set on the other origins.
+```javascript
+const google = new AuthClient({ openIdProvider: "google" });
+const acme = new AuthClient({ ssoDomain: "acme.com" });
+```
 
-```js
-const authClient = new AuthClient({
-  identityProvider: "https://id.ai/authorize",
-  derivationOrigin: "https://<canister-id>.icp.net",
+### Checking an organization's domain
+
+A client built with `ssoDomain` checks its own domain through II as soon as it is constructed and reports the result like the session: a synchronous snapshot from `getSsoStatus()`, change notifications from `subscribe()`. No exceptions, no `AbortSignal`.
+
+```typescript
+type SsoStatus =
+  | { state: "checking" }
+  | { state: "available"; name?: string }      // name from the org's file: "Continue with Acme Corp"
+  | { state: "invalid"; reason: string }       // not a domain: show reason, the user fixes the input
+  | { state: "unavailable"; retryAfter?: Date; reason?: string }; // no SSO there, or failing; reason is II's, when given
+```
+
+Checking while the user types:
+
+```javascript
+let client;
+let timer;
+
+input.addEventListener("input", () => {
+  client?.dispose();  // also stops the old client's check
+  client = undefined; // Continue never signs in to the old domain
+  showSpinner();
+
+  clearTimeout(timer); // debounce: one client per pause, not per keystroke
+  timer = setTimeout(() => {
+    const next = new AuthClient({ ssoDomain: input.value }); // never throws for the domain
+    next.subscribe(() => render(next.getSsoStatus()));
+    render(next.getSsoStatus());
+    client = next;
+  }, 300);
+});
+
+function render(sso) {
+  switch (sso.state) {
+    case "checking":    return showSpinner();
+    case "available":   return enableContinue(sso.name);
+    case "invalid":     return showNotADomain(sso.reason);
+    case "unavailable": return showUnavailable(sso.retryAfter, sso.reason);
+  }
+}
+
+// Synchronous in the click handler: never await the check first.
+continueButton.addEventListener("click", () => {
+  client?.signIn().then(showApp, showSignInError);
 });
 ```
 
-**2. The derivation origin's canister serves the list.** Put the file at `dir/.well-known/ii-alternative-origins`:
+- A superseded client is disposed before it can publish, so stale results never render. Debounce the input as above: building a client per keystroke churns clients and checks.
+- `refreshSsoStatus()` re-runs the check for a "Try again" button. While `retryAfter` is in the future, II answers `unavailable` again at once with no new fetch, so disable the button and show a countdown ("Try again in 2 min"). It does nothing on an `invalid` client: the user fixes the input, which builds a new client. A client never re-checks by itself.
+- `signIn()` proceeds in every state: II resolves the domain itself and shows its own loading and error screens, for an `invalid` value too. A closed popup or failed authentication rejects in any state.
+- `invalid` follows II's own rules: at least two labels of 1 to 63 letters, digits, or hyphens, no hyphen at either end, no `--` in a label's third and fourth places (punycode `xn--` aside), at most 253 characters, and a port only on a loopback host (`localhost`, `127.0.0.1`, or a name under `.localhost`). Its `reason` names every problem found.
+- The check warms II's cache, so `signIn()` on the same client starts fast.
 
-```json
-{ "alternativeOrigins": ["https://shop.example.com"] }
-```
+How the organization sets up its side (OIDC client, the `ii-openid-configuration` file, per-app access, the limits that reject the file, caching): `references/enterprise-sso.md`.
 
-A maximum of 10 alternative origins can be listed. Entries are origins — no trailing slashes and no paths.
+## Identity attributes
 
-**3. With `@dfinity/static-site`, add a `_headers` block.** `.well-known/` is uploaded automatically, but this file has no extension, so its media type is not `application/json`, and the certified-assets canister sets no CORS header by default. II needs both:
+When the backend needs more than the principal (e.g. a verified email), II returns a signed attribute bundle alongside the delegation. The backend exposes two methods: `_internet_identity_sign_in_start` mints a nonce, `_internet_identity_sign_in_finish` verifies the bundle. The `identity-attributes` library adds both: the `mo:identity-attributes` mixin in Motoko, and the `#[identity_attributes]` attribute in Rust (`references/rust-identity-attributes.md`). Both return the same Candid types, so the frontend is the same against either.
 
-```
-/.well-known/ii-alternative-origins
-  Content-Type: application/json
-  Access-Control-Allow-Origin: *
-```
+### Keys
 
-Do **not** reach for `.ic-assets.json5` — that is the legacy asset canister's config file, and the static-site recipe does not read or even upload it, so the headers would silently never apply. See the `static-site` skill.
+`requestAttributes({ keys, nonce })` requires both; there is no default key set.
 
-**Order matters.** Pin the derivation origin before an origin has users. Repointing an origin that has already collected sign-ins orphans every account made under it.
-
-### Frontend: Requesting Identity Attributes
-
-When the backend needs more than the user's principal (e.g., a verified email), Internet Identity can return signed attributes alongside the delegation. The flow is a two-method handshake on the backend: `_internet_identity_sign_in_start` mints a nonce, and `_internet_identity_sign_in_finish` verifies the bundle. In Motoko the `mo:identity-attributes` mixin provides both methods; in Rust you implement them by hand (see "Backend: Reading Identity Attributes"). The frontend below is identical against either backend.
-
-#### Available attribute keys
-
-`requestAttributes({ keys, nonce })` requires both `keys` and `nonce`: there is no default key set, you must pass an explicit list. The keys II currently accepts are:
-
-| Key | What it IS | When to use |
+| Key | Meaning | Use for |
 |---|---|---|
-| `name` | The user's display name from the II-linked account. | Personalisation in the UI. |
-| `email` | The raw email string from the user's II-linked account. **II does not check it.** Treat as user-supplied input. | Mailing-list signups, contact email, anything where you don't gate access on the email. |
-| `verified_email` | The same email as `email`, but only present when the source OpenID provider (e.g., Google) marked it as verified and II surfaced that signal. **The provider's verification is what makes it trustworthy.** | Access gating (e.g. an admin allowlist by email). Treat this as the only trustworthy email for authorisation. |
+| `name` | Display name from the user's II-linked account | Personalisation |
+| `email` | Raw address from the II-linked account; **II does not check it** | Contact info, mailing lists |
+| `verified_email` | Present only when II established the user controls the address (an OpenID provider marked it verified, or the user verified it with II) | Access gating; the only email to authorise on |
 
-Request both `email` and `verified_email` if you want fallback behaviour: when the source provider marked the email as verified, both keys are present with the same value; when it didn't, only `email` is returned.
+Request both `email` and `verified_email` for fallback: when verified, both carry the same value; otherwise only `email` arrives.
 
-`scopedKeys({ openIdProvider, keys? })` rewrites the keys above into provider-scoped keys of the form `openid:<provider-url>:<key>`, so II returns the values from the linked OpenID account directly (with implicit consent, no extra prompt). Provider URLs:
+`scopedKeys` scopes keys to the account the user signs in with, so they are shared in the same step with no extra prompt:
 
-| Provider | URL prefix in the bundle keys |
-|---|---|
-| `'google'` | `openid:https://accounts.google.com:` |
-| `'apple'` | `openid:https://appleid.apple.com:` |
-| `'microsoft'` | `openid:https://login.microsoftonline.com/{tid}/v2.0:` (the `{tid}` part is literal: do not substitute a tenant ID into it) |
+| Call | Keys | Default `keys` |
+|---|---|---|
+| `scopedKeys({ openIdProvider: 'google' })` | `openid:https://accounts.google.com:<key>` | `name`, `email`, `verified_email` |
+| `scopedKeys({ openIdProvider: 'apple' })` | `openid:https://appleid.apple.com:<key>` | same |
+| `scopedKeys({ openIdProvider: 'microsoft' })` | `openid:https://login.microsoftonline.com/{tid}/v2.0:<key>` (`{tid}` literal) | same |
+| `scopedKeys({ ssoDomain: 'acme.com' })` | `sso:acme.com:<key>` | `name`, `email` (no `verified_email`) |
 
-The `keys` argument to `scopedKeys` is optional and defaults to `['name', 'email', 'verified_email']`. (`requestAttributes` itself has no default; the `scopedKeys` helper just builds the array you then pass to it.) Examples:
+Pass `keys` to narrow, e.g. `scopedKeys({ openIdProvider: 'google', keys: ['name', 'verified_email'] })`.
 
-- `scopedKeys({ openIdProvider: 'google' })` &rarr; `['openid:https://accounts.google.com:name', 'openid:https://accounts.google.com:email', 'openid:https://accounts.google.com:verified_email']`
-- `scopedKeys({ openIdProvider: 'google', keys: ['email'] })` &rarr; `['openid:https://accounts.google.com:email']`
-
-The same `email` vs `verified_email` rule applies to scoped keys: use the verified variant when the email gates access.
+### Frontend
 
 ```javascript
 import { AuthClient } from "@icp-sdk/auth/client";
 import { AttributesIdentity } from "@icp-sdk/core/identity";
 import { HttpAgent, Actor } from "@icp-sdk/core/agent";
+import { safeGetCanisterEnv } from "@icp-sdk/core/agent/canister-env";
 import { Principal } from "@icp-sdk/core/principal";
 
 const II_PRINCIPAL = "rdmx6-jaaaa-aaaaa-aaadq-cai";
+const rootKey = safeGetCanisterEnv()?.IC_ROOT_KEY;
 
-// `idl` and `canisterId` are your backend's interface factory and ID. The
-// backend exposes _internet_identity_sign_in_start / _internet_identity_sign_in_finish.
 async function signInWithAttributes(authClient, canisterId, idl) {
   // Anonymous handle, used only to mint the nonce.
-  const anonymousAgent = await HttpAgent.create();
-  const anonymousActor = Actor.createActor(idl, { agent: anonymousAgent, canisterId });
+  const anonymousActor = Actor.createActor(idl, { agent: await HttpAgent.create({ rootKey }), canisterId });
 
-  // Mint the nonce, sign in, and request attributes in parallel. Passing the
-  // nonce as a promise lets requestAttributes start before it resolves, so the
-  // user still sees a single Internet Identity interaction. A frontend-generated
-  // nonce would defeat replay protection — see Mistake #9.
-  const noncePromise = anonymousActor._internet_identity_sign_in_start();
-  const signInPromise = authClient.signIn({
-    maxTimeToLive: BigInt(8) * BigInt(3_600_000_000_000), // 8 hours in nanoseconds
-  });
+  // In parallel, one interaction for the user. `nonce` is a function the client
+  // calls when it needs the value, so the request is in flight while II opens.
+  const signInPromise = authClient.signIn();
   const attributesPromise = authClient.requestAttributes({
-    keys: ["name", "verified_email"], // library reads verified_email for its email field
-    nonce: noncePromise,
+    keys: ["name", "verified_email"],
+    nonce: () => anonymousActor._internet_identity_sign_in_start(),
   });
 
   const identity = await signInPromise;
   const attributes = await attributesPromise;
 
-  // Wrap the identity so the signed bundle travels as sender_info on each call.
+  // The bundle travels as sender_info on each call made with this identity.
   const verifiedAgent = await HttpAgent.create({
     identity: new AttributesIdentity({
       inner: identity,
       attributes,
-      // The Internet Identity backend canister is the trusted attribute signer.
       signer: { canisterId: Principal.fromText(II_PRINCIPAL) },
     }),
+    rootKey,
   });
   const verifiedActor = Actor.createActor(idl, { agent: verifiedAgent, canisterId });
 
-  // The backend verifies signer, origin, nonce, and freshness, then runs its
-  // onVerified logic. Returns { ok } on success, { err } otherwise.
   const result = await verifiedActor._internet_identity_sign_in_finish();
   if ("err" in result) {
     throw new Error(`Attribute verification failed: ${JSON.stringify(result.err)}`);
@@ -266,39 +307,11 @@ async function signInWithAttributes(authClient, canisterId, idl) {
 }
 ```
 
-Each signed bundle carries three implicit fields the backend MUST verify:
-- `implicit:nonce` — matches a single-use nonce the canister issued and consumes on sign-in, so a captured bundle cannot be replayed.
-- `implicit:origin` — the frontend origin, preventing a malicious dapp from forwarding bundles to a different backend.
-- `implicit:issued_at_timestamp_ns` — issuance time, letting the canister reject stale bundles even when the nonce is still valid.
+For one-click sign-in, build the client with `openIdProvider` or `ssoDomain`, add `scopedKeys` to the `@icp-sdk/auth/client` import, and request `scopedKeys({ openIdProvider: "google", keys: ["name", "verified_email"] })` or `scopedKeys({ ssoDomain: "acme.com" })` instead; the rest is unchanged.
 
-For OpenID one-click sign-in, scope the attributes to the provider with the `scopedKeys` helper: authentication and attribute sharing happen in a single step (no extra prompt). Construct the client with `openIdProvider`, then swap the `keys` for the scoped forms. The rest of `signInWithAttributes` above is unchanged.
+Every bundle carries three implicit fields the backend MUST verify: `implicit:nonce` (one it issued and has not consumed), `implicit:origin` (a trusted frontend origin), `implicit:issued_at_timestamp_ns` (fresh, typically within five minutes).
 
-```javascript
-import { AuthClient, scopedKeys } from "@icp-sdk/auth/client";
-
-const authClient = new AuthClient({
-  identityProvider: "https://id.ai/authorize",
-  openIdProvider: "google",
-});
-
-// In signInWithAttributes, request the Google-scoped keys instead. They arrive
-// in the bundle as e.g. "openid:https://accounts.google.com:verified_email",
-// and the mo:identity-attributes library maps them onto the same name/email fields.
-const attributesPromise = authClient.requestAttributes({
-  keys: scopedKeys({ openIdProvider: "google", keys: ["name", "verified_email"] }),
-  nonce: noncePromise,
-});
-```
-
-### Backend: Reading Identity Attributes
-
-The backend exposes two methods the frontend calls: `_internet_identity_sign_in_start` (mints a nonce) and `_internet_identity_sign_in_finish` (verifies the wrapped bundle and runs your logic). The checks are the same in both languages — the bundle must be signed by a *trusted* signer, its `implicit:origin` must be one you allow, its `implicit:issued_at_timestamp_ns` must be fresh, and its `implicit:nonce` must be one you issued and have not consumed — but Motoko gets them from a library and Rust does them by hand.
-
-**Always verify the signer.** The IC checks that the bundle is signed; it does not check *who* signed it. Any canister can produce a valid bundle. The trusted signer for II is `rdmx6-jaaaa-aaaaa-aaadq-cai`.
-
-#### Motoko: the `mo:identity-attributes` mixin
-
-Add the library to `mops.toml`:
+### Backend: Motoko
 
 ```toml
 [dependencies]
@@ -309,7 +322,10 @@ core                = "2.5.0"
 moc = "1.6.0"
 ```
 
-`include IdentityAttributes({ onVerified })` injects both sign-in methods and runs your `onVerified` callback only on a bundle that passes every check. It resolves the bundle to `{ name : ?Text; email : ?Text; sso : ?Text }` — `email` comes from the `verified_email` key (or its `openid:` / `sso:` scoped form), which is why the frontend requests `verified_email`. `sso` is the matched trusted domain when name/email came from `sso:` keys, otherwise `null`.
+`include IdentityAttributes({ onVerified })` injects both methods and runs `onVerified` only on a bundle that passes the signer, origin, nonce, and freshness checks. It resolves the bundle to `{ name : ?Text; email : ?Text; sso : ?Text }`:
+
+- OpenID and unscoped sources: `email` comes from `verified_email` (or `openid:<provider>:verified_email`), which is why the frontend requests `verified_email`.
+- SSO sources: `name` and `email` come from `sso:<domain>:name` / `sso:<domain>:email`, accepted only for a domain in `trusted_sso_domains`, and `sso` is that domain. Otherwise `sso` is `null`.
 
 ```motoko
 import IdentityAttributes "mo:identity-attributes";
@@ -321,190 +337,65 @@ persistent actor {
 
   let profiles = Map.empty<Principal, Profile>();
 
-  // Injects _internet_identity_sign_in_start / _internet_identity_sign_in_finish.
-  // onVerified runs only on a bundle that passed the signer, origin, nonce, and
-  // freshness checks.
   include IdentityAttributes({
     onVerified = func(caller, attrs) {
       profiles.add(caller, attrs);
     };
   });
 
-  public query func getProfile(caller : Principal) : async ?Profile {
-    profiles.get(caller)
+  public query func getProfile(userId : Principal) : async ?Profile {
+    profiles.get(userId)
   };
 };
 ```
-
-Configure the env vars in `icp.yaml` so `icp deploy` sets them on the canister:
 
 ```yaml
 canisters:
   - name: backend
     settings:
       environment_variables:
-        # II backend principal (required). List your local II principal too if tests run against it.
+        # Required. A local II (`ii: true`) has the same principal.
         trusted_attribute_signers: "rdmx6-jaaaa-aaaaa-aaadq-cai"
-        # Allowed frontend origins, comma-separated (required).
+        # Required, comma-separated.
         frontend_origins: "https://your-app.icp.net"
-        # Trusted SSO domains, comma-separated (optional; omit to reject all sso:* keys).
+        # Optional, comma-separated; omit to reject all sso:* keys.
         trusted_sso_domains: "your-org.com"
 ```
 
-If `trusted_attribute_signers` is unset the bundle is rejected as untrusted; if `frontend_origins` is unset `_internet_identity_sign_in_finish` returns `#err(#FrontendOriginsNotConfigured)`. Both are the right behavior: an unconfigured canister must not trust attribute bundles. The method returns `Result<(), IdentityAttributesError>`; the error variants (`#NoAttributes`, `#MalformedCandid`, `#FrontendOriginMismatch`, `#Stale`, `#UnknownNonce`, `#AmbiguousAttribute`, `#UntrustedSsoSource`, `#MixedSsoSources`) tell the frontend whether to retry with a fresh nonce or surface a bug.
+Unset `trusted_attribute_signers` rejects every bundle as untrusted; unset `frontend_origins` makes `_internet_identity_sign_in_finish` return `#err(#FrontendOriginsNotConfigured)`. The error variants (`#NoAttributes`, `#MalformedCandid`, `#FrontendOriginMismatch`, `#Stale`, `#UnknownNonce`, `#AmbiguousAttribute`, `#UntrustedSsoSource`, `#MixedSsoSources`) tell the frontend whether to retry with a fresh nonce or surface a bug.
 
-#### Rust: implement the same two methods by hand
+## Serving an app at more than one origin
 
-There is no CDK wrapper yet (`ic-cdk >= 0.20.1`), so write the two methods yourself. `_internet_identity_sign_in_start` mints a nonce and stores it; `_internet_identity_sign_in_finish` checks the signer with `msg_caller_info_signer()`, decodes the ICRC-3 `Value::Map` from `msg_caller_info_data()`, and verifies origin, freshness, and the nonce before reading attributes. This mirrors what the Motoko library does internally. The bundle's entries are:
+II derives a principal per **origin**, so `https://<canister-id>.icp.net` and `https://shop.example.com` are two different users. Pick **one** derivation origin (the canister address: custom domains can change, the canister address cannot) and list the others as alternative origins. Pin it before an origin has users: repointing an origin with existing sign-ins orphans every account made under it.
 
-- `implicit:nonce` (Blob) — must match a nonce this canister minted and not yet consumed.
-- `implicit:origin` (Text) — must match a trusted frontend origin.
-- `implicit:issued_at_timestamp_ns` (Nat) — reject if outside your freshness window.
-- The attribute keys you requested (e.g. `"verified_email"`, or the `openid:` / `sso:` scoped form).
+1. The alternative origin passes `derivationOrigin`; the primary origin does not:
 
-```rust
-use candid::{decode_one, CandidType, Deserialize, Principal};
-use ic_cdk::api::{msg_caller, msg_caller_info_data, msg_caller_info_signer, time};
-use ic_cdk::update;
-use std::cell::RefCell;
-use std::collections::HashSet;
+   ```js
+   const authClient = new AuthClient({ derivationOrigin: "https://<canister-id>.icp.net" });
+   ```
 
-const II_PRINCIPAL: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
-const TRUSTED_ORIGIN: &str = "https://your-app.icp.net";
-const FRESHNESS_NS: u64 = 300_000_000_000; // 5 minutes
+2. The derivation origin serves `/.well-known/ii-alternative-origins` (in the static-site build, `dir/.well-known/ii-alternative-origins`):
 
-thread_local! {
-    // Nonces issued by sign_in_start and consumed by sign_in_finish.
-    static PENDING_NONCES: RefCell<HashSet<Vec<u8>>> = RefCell::new(HashSet::new());
-}
+   ```json
+   { "alternativeOrigins": ["https://shop.example.com"] }
+   ```
 
-// Mirrors the mo:identity-attributes Result so the frontend's `"err" in result`
-// check works against either backend.
-#[derive(CandidType)]
-enum SignInResult {
-    #[serde(rename = "ok")]
-    Ok,
-    #[serde(rename = "err")]
-    Err(String),
-}
+   At most **100** entries, origins only (no trailing slash, no path). Over the cap, II rejects the **entire list** ("has too many entries: To prevent misuse at most 100 alternative origins are allowed"): every alternative origin stops authenticating, not just the extras.
 
-#[derive(CandidType, Deserialize)]
-enum Icrc3Value {
-    Nat(candid::Nat),
-    Int(candid::Int),
-    Blob(Vec<u8>),
-    Text(String),
-    Array(Vec<Icrc3Value>),
-    Map(Vec<(String, Icrc3Value)>),
-}
+3. With `@dfinity/static-site`, add a `_headers` block (the file has no extension, and certified assets set no CORS header by default):
 
-fn lookup_text<'a>(entries: &'a [(String, Icrc3Value)], key: &str) -> Option<&'a str> {
-    entries.iter().find_map(|(k, v)| match v {
-        Icrc3Value::Text(s) if k == key => Some(s.as_str()),
-        _ => None,
-    })
-}
+   ```
+   /.well-known/ii-alternative-origins
+     Content-Type: application/json
+     Access-Control-Allow-Origin: *
+   ```
 
-fn lookup_blob<'a>(entries: &'a [(String, Icrc3Value)], key: &str) -> Option<&'a [u8]> {
-    entries.iter().find_map(|(k, v)| match v {
-        Icrc3Value::Blob(b) if k == key => Some(b.as_slice()),
-        _ => None,
-    })
-}
+Sharing one sign-in across sibling subdomains builds on this: `references/shared-sessions.md`.
 
-fn lookup_nat<'a>(entries: &'a [(String, Icrc3Value)], key: &str) -> Option<&'a candid::Nat> {
-    entries.iter().find_map(|(k, v)| match v {
-        Icrc3Value::Nat(n) if k == key => Some(n),
-        _ => None,
-    })
-}
+## App metadata on the sign-in screen
 
-// Mint a fresh nonce. The frontend calls this anonymously before sign-in.
-#[update]
-async fn _internet_identity_sign_in_start() -> Vec<u8> {
-    let nonce = ic_cdk::management_canister::raw_rand()
-        .await
-        .expect("raw_rand failed");
-    PENDING_NONCES.with_borrow_mut(|n| n.insert(nonce.clone()));
-    nonce
-}
+Serve `/.well-known/ii-app-metadata` (`{ "name", "description", "logo" }`, all optional) on the derivation origin, with CORS on the document and the logo, and II shows your app's name, tagline, and logo next to the origin. `name` at most 40 and `description` at most 120 code points; `logo` a relative URL to a same-origin raster image (no SVG). One invalid field invalidates the whole document. Full rules: `references/app-metadata.md`.
 
-// Runs every check the mo:identity-attributes mixin runs internally.
-fn verified_attributes() -> Result<Vec<(String, Icrc3Value)>, String> {
-    // 1. Trusted signer: the IC checks the signature, not who signed it.
-    let trusted = Principal::from_text(II_PRINCIPAL).unwrap();
-    if msg_caller_info_signer() != Some(trusted) {
-        return Err("Untrusted attribute signer".to_string());
-    }
+## Backend: Access Control
 
-    // 2. Decode the bundle as an ICRC-3 Value::Map.
-    let value: Icrc3Value =
-        decode_one(&msg_caller_info_data()).map_err(|_| "Malformed attribute bundle".to_string())?;
-    let Icrc3Value::Map(entries) = value else {
-        return Err("Expected attribute map".to_string());
-    };
-
-    // 3. Origin must be one we allow.
-    let origin = lookup_text(&entries, "implicit:origin").ok_or("Missing origin")?;
-    if origin != TRUSTED_ORIGIN {
-        return Err(format!("Untrusted frontend origin: {origin}"));
-    }
-
-    // 4. Bundle must be fresh.
-    let issued_at: u64 = lookup_nat(&entries, "implicit:issued_at_timestamp_ns")
-        .ok_or("Missing timestamp")?
-        .0
-        .clone()
-        .try_into()
-        .map_err(|_| "Timestamp out of range".to_string())?;
-    if time() > issued_at + FRESHNESS_NS {
-        return Err("Bundle too old".to_string());
-    }
-
-    // 5. Nonce must be one we issued and have not consumed yet.
-    let nonce = lookup_blob(&entries, "implicit:nonce").ok_or("Missing nonce")?;
-    if !PENDING_NONCES.with_borrow_mut(|n| n.remove(nonce)) {
-        return Err("Unknown or already-consumed nonce".to_string());
-    }
-
-    Ok(entries)
-}
-
-#[update]
-fn _internet_identity_sign_in_finish() -> SignInResult {
-    let entries = match verified_attributes() {
-        Ok(entries) => entries,
-        Err(e) => return SignInResult::Err(e),
-    };
-
-    // Your app logic. verified_email gates access — see Mistake #12.
-    let Some(email) = lookup_text(&entries, "verified_email") else {
-        return SignInResult::Err("Missing verified_email".to_string());
-    };
-    let caller = msg_caller();
-    let name = lookup_text(&entries, "name");
-    // e.g. persist a profile keyed by `caller` here.
-    let _ = (caller, email, name);
-
-    SignInResult::Ok
-}
-```
-
-### Backend: Access Control
-
-Backend access control (anonymous principal rejection, role guards, caller binding in async functions) is not II-specific — the same patterns apply regardless of authentication method. See the **canister-security** skill for complete Motoko and Rust examples.
-
-## 5.x API notes
-
-If you are pinned to `@icp-sdk/auth` 5.x, the same flow uses a different (callback-based) API:
-
-- `await AuthClient.create({...})` instead of `new AuthClient({...})`
-- `identityProvider` passed per-call to `login({...})` rather than at construction
-- `authClient.login({ onSuccess, onError })` — promise wrapper required around it
-- `authClient.logout()` instead of `authClient.signOut()`
-- `await authClient.isAuthenticated()` (async) instead of sync
-- `authClient.getIdentity()` (sync) instead of async
-- 5.x auto-appends `/authorize` to the `identityProvider` URL, so you can pass just `https://id.ai`. In 7.x the path is required.
-- No `requestAttributes` / `AttributesIdentity` support — the identity-attributes flow above requires 7.x.
-
-Upgrade to 7.x when you can — the promise-based API is harder to misuse and the callback variant has been removed.
+Anonymous-principal rejection, role guards, and caller binding in async functions are not II-specific: see the **canister-security** skill.
