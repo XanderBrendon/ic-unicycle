@@ -6,6 +6,8 @@ compatibility: "moc >= 1.15.0, core >= 2.5.0"
 metadata:
   title: Troubleshooting Motoko Migrations
   category: Motoko
+  summary: "Fix Motoko migration-chain errors the regular migration rules don't explain."
+  keywords: "Motoko, migration error, upgrade failed, compatibility error, frozen migration, OldActor, stable compatibility, debugging, troubleshooting"
 ---
 
 # Troubleshooting Motoko Migrations
@@ -37,7 +39,7 @@ Two consequences drive most of the rules in this skill:
 `mops check` validates your chain against the **deployed** canister's stable signature (its `.most` snapshot), not against local git history. So:
 
 - Diagnostics can name fields that are no longer anywhere in your source — they come from the deployed version.
-- The one-pending-migration limit counts migrations **not yet deployed**. Files that are already live do not count toward it.
+- The one-pending-migration limit counts migrations **newer than that baseline**. Files the baseline already records do not count toward it.
 - The stable-signature major in a `.most` header identifies the persistence model: `1` classic, `3` legacy inline `(with migration = ...)`, `4` enhanced migration chain. Once a project reaches `4` it never goes back (see [EM is one-way](#em-is-one-way)).
 
 ## Diagnostics you may hit
@@ -50,6 +52,7 @@ Two consequences drive most of the rules in this skill:
 | `M0255` stable signature downgrade                        | The build would move the canister from an enhanced chain back to an older persistence model — usually because the chain or the mops migrations config was removed | Restore what was removed; there is no supported downgrade                                                   |
 | Chain start does not match the baseline                   | The first migration's `OldActor` does not describe the state the canister actually holds — the classic case is a converted project where the chain starts from the legacy shape, not `{}` | See [Converted projects](#converted-legacy--enhanced-projects); do not rewrite `OldActor` to `{}`           |
 | `M0268` migration directory disagrees with deployed history | An already-applied migration was edited, deleted, or reordered, so the chain no longer matches the history recorded by the stable baseline. Surfaces at `mops build` (which folds the deployed baseline via `--stable-baseline`) and can pass `mops check` when `check-limit` trims that migration out | Restore the applied migration to exactly what was deployed and express further changes as a new migration. Only the oldest migrations may be trimmed; an applied migration in the middle cannot be removed |
+| `M0278` file does not export a public `migration` function (warning `M0251` on moc 1) | A file in the chain directory has no `public func migration`, so the chain skips it and its migration never runs | Name the function `migration`; move helper modules out of the chain directory |
 | `M0014` effectful actor body (older toolchains)           | Initialization work sitting in the actor body                                                                | Keep the actor body static — see [Static actor body](#static-actor-body)                                    |
 | `IC0503` missing migration var (runtime, after deploy)    | A stable field never received a value — typically an edited or renamed applied migration, or a field added without a migration | Add a new migration that supplies the field; never repair by editing the old file                          |
 | `IC0505` invalid custom section (install only, build and check pass) | The chain's stable-type history has outgrown the platform's custom-section limit | Nothing local fixes it — stop adding migrations and report it; see [Why chains must stay short](#why-chains-must-stay-short) |
@@ -79,7 +82,7 @@ A project can also inherit such a chain without having been converted itself —
 
 Where a hosting platform owns the mops migrations config — the `[canisters.<name>.migrations]` section, its `chain` path, and `check-limit` — you cannot add, remove, or alter it, and the tooling will reject attempts.
 
-- **Never raise or drop `check-limit` to clear a "too many pending migrations" error.** The fix is always to fold the extra changes into a single pending migration. Every file the error lists has not been applied yet, so any of them can be edited.
+- **Never raise or drop `check-limit` to clear a "too many pending migrations" error.** The fix is always to fold every change into the latest pending migration, which the error names, and delete the other pending files. Every file the error lists has not been applied yet, so you can edit or delete any of them.
 - **The chain directory is whatever `chain = ...` says.** It is normally `src/backend/migrations`, but a project imported under a non-default canister name can differ. Read the mops config rather than assuming the path.
 - If the migrations section appears to be missing from a project that has a chain, do not re-add it yourself; report the inconsistency.
 
@@ -110,7 +113,7 @@ Nothing in the toolchain caps chain length, so the one-migration-per-version dis
 
 The actor body must not do work. Stable fields are typed declarations; their values come from the chain.
 
-Older toolchains rejected any effectful actor body outright, and that compiler check has since been relaxed for transient bindings — but the rule stands regardless of whether the compiler complains, because **top-level seeding re-runs on every upgrade** and would overwrite live state.
+Older toolchains rejected any effectful actor body outright, and that compiler check has since been relaxed for transient bindings — but the rule stands regardless of whether the compiler complains, because **top-level seeding re-runs on every upgrade** and would overwrite live state. Starting timers is the exception: upgrades cancel them, so recurring timers belong in the actor body (see `writing-motoko`).
 
 Initialization belongs in exactly two places:
 
@@ -119,7 +122,7 @@ Initialization belongs in exactly two places:
 
 ## When you cannot resolve it
 
-Do not create room to proceed by relaxing protected configuration, deleting or renaming history, or rewriting a frozen file. Those turn a build failure into data loss. If the chain and the deployed signature genuinely disagree in a way none of the above explains, stop and report the mismatch: which fields the checker names, what the latest migration's `NewActor` declares, and what `main.mo` declares.
+Do not create room to proceed by relaxing protected configuration, deleting or renaming applied migrations, or rewriting a frozen file. Those turn a build failure into data loss. If the chain and the deployed signature genuinely disagree in a way none of the above explains, stop and report the mismatch: which fields the checker names, what the latest migration's `NewActor` declares, and what `main.mo` declares.
 
 ## Related skills
 
