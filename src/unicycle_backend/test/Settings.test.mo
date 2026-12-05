@@ -83,3 +83,8 @@ test("suspendDeadline adds 60 days", func() {
   assert Settings.suspendDeadline(0) == 60 * 24 * 60 * 60 * 1_000_000_000;
   assert Settings.suspendDeadline(5) == 5 + 60 * 24 * 60 * 60 * 1_000_000_000;
 });
+
+test("suspendedAt inverts suspendDeadline; saturates at 0", func() {
+  assert Settings.suspendedAt(Settings.suspendDeadline(1_234)) == 1_234;
+  assert Settings.suspendedAt(5) == 0;
+});

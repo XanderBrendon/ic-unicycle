@@ -20,6 +20,25 @@ module {
     switch (r.result) { case (#ok b) b; case (#err _) 0 };
   };
 
+  // The newest failure across one canister's top-ups and cycle reads (both
+  // stored newest-first) — what explains its failure streak. A deferred top-up
+  // is not a failure; a tie goes to the top-up.
+  public func latestFailure(topUps : [Types.TopUp], readings : [Types.CycleReading]) : ?{ at : Nat; message : Text } {
+    var topUpErr : ?{ at : Nat; message : Text } = null;
+    label scan for (u in topUps.vals()) {
+      switch (u.result) { case (#err m) { topUpErr := ?{ at = u.attemptedAt; message = m }; break scan }; case _ {} };
+    };
+    var readErr : ?{ at : Nat; message : Text } = null;
+    label scan for (r in readings.vals()) {
+      switch (r.result) { case (#err m) { readErr := ?{ at = r.recordedAt; message = m }; break scan }; case _ {} };
+    };
+    switch (topUpErr, readErr) {
+      case (?t, ?r) { if (r.at > t.at) { ?r } else { ?t } };
+      case (?t, null) { ?t };
+      case (null, r) { r };
+    };
+  };
+
   // newest-first list → first #ok is the latest
   public func latestOk(readings : [Types.CycleReading]) : ?Types.CycleReading {
     for (r in readings.vals()) { switch (r.result) { case (#ok _) return ?r; case (#err _) {} } };

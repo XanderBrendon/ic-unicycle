@@ -72,6 +72,7 @@ persistent actor class Unicycle(
   public type AddTrackedSnsError = Types.AddTrackedSnsError;
   public type RemoveTrackedSnsError = Types.RemoveTrackedSnsError;
   public type AdminRemoveCanisterError = Types.AdminRemoveCanisterError;
+  public type AdminRestoreError = Types.AdminRestoreError;
   public type TrackedCanister = Types.TrackedCanister;
   public type TunableInfo = Types.TunableInfo;
   public type CycleReading = Types.CycleReading;
@@ -106,6 +107,7 @@ persistent actor class Unicycle(
   public type AdminSettings = Types.AdminSettings;
   public type AdminTrackedRow = Types.AdminTrackedRow;
   public type AdminTopUpRow = Types.AdminTopUpRow;
+  public type AdminSuspendedRow = Types.AdminSuspendedRow;
   public type AdminPageArg = Types.AdminPageArg;
   public type AdminTrackedPage = Types.AdminTrackedPage;
   public type AdminTopUpPage = Types.AdminTopUpPage;
@@ -4059,6 +4061,61 @@ persistent actor class Unicycle(
     };
   };
 
+  // Every AUTO-suspended entry (FailureStreak.autoSuspendedUntil), newest
+  // suspension first, for the admin restore panel. Unpaged: suspended entries
+  // are auto-removed 60 days on, so the set stays small.
+  public shared query ({ caller }) func adminListAutoSuspended() : async Result.Result<[AdminSuspendedRow], AdminError> {
+    if (caller.isAnonymous()) return #err(#anonymous);
+    if (not isAdmin(caller)) return #err(#notAdmin);
+    let threshold = tunable(MAX_CONSECUTIVE_TOPUP_FAILURES);
+    let rows = List.empty<AdminSuspendedRow>();
+    for ((owner, userMap) in tracked.entries()) {
+      for ((canisterId, config) in userMap.entries()) {
+        let streak = streakFor(owner, canisterId);
+        switch (FailureStreak.autoSuspendedUntil(config, streak, threshold)) {
+          case null {};
+          case (?until) {
+            rows.add({
+              owner;
+              canisterId;
+              nickname = config.nickname;
+              suspendedAt = Settings.suspendedAt(until);
+              suspendedUntil = until;
+              consecutiveFailures = streak;
+              lastError = History.latestFailure(topUpsFor(owner, canisterId), readingsFor(canisterId));
+            });
+          };
+        };
+      };
+    };
+    #ok(rows.toArray().sort(func(a, b) { Nat.compare(b.suspendedAt, a.suspendedAt) }));
+  };
+
+  // Admin restore of an AUTO-suspended entry — e.g. after the 2026-12 ICPSwap
+  // outage failed top-ups through no fault of the owner. Refuses a suspension
+  // the owner set themselves. Delegates to setCanisterSuspendedFor, which also
+  // clears the streak, so the entry gets the full threshold of retries again;
+  // the next sweep services it.
+  public shared ({ caller }) func adminRestoreAutoSuspended(
+    owner : Principal,
+    canisterId : Principal,
+  ) : async Result.Result<(), AdminRestoreError> {
+    if (caller.isAnonymous()) return #err(#anonymous);
+    if (not isAdmin(caller)) return #err(#notAdmin);
+    let config = switch (configFor(owner, canisterId)) {
+      case null { return #err(#notTracked) };
+      case (?c) c;
+    };
+    let threshold = tunable(MAX_CONSECUTIVE_TOPUP_FAILURES);
+    if (FailureStreak.autoSuspendedUntil(config, streakFor(owner, canisterId), threshold) == null) {
+      return #err(#notAutoSuspended);
+    };
+    // The entry is tracked (checked above), the only way this can fail.
+    ignore setCanisterSuspendedFor(owner, canisterId, false);
+    log(#info, #admin, "adminRestoreAutoSuspended owner=" # owner.toText() # " canister=" # canisterId.toText(), ?caller);
+    #ok();
+  };
+
   public shared ({ caller }) func recordCyclesNow(
     canisterId : Principal
   ) : async Result.Result<(), RecordCyclesError> {
@@ -5988,6 +6045,70 @@ persistent actor class Unicycle(
     #ok();
   };
 
+  // Admin refund of ICP stranded in the backend's default account (2026-12
+  // ICPSwap pause: deposit legs aborted before the unstage fix left staged ICP
+  // there). Pays only into `owner`'s own deposit subaccount — never an
+  // arbitrary account — and only from the headroom above pendingHarvestIcp.
+  // `createdAtTime` (ns, within the ledger's 24h dedup window) makes it
+  // idempotent: a retry with the SAME value returns the original block instead
+  // of sending twice. No balance event is booked; the aborted leg never booked
+  // a debit either.
+  //
+  // Sent refunds are remembered by owner/amount/createdAtTime, so a re-run
+  // returns the landed block BEFORE the headroom check (which that refund
+  // shrank) could refuse it. Transient: after an upgrade the ledger's own
+  // dedup still blocks a double send, provided headroom allows the attempt.
+  transient let refundsSent = Map.empty<Text, Nat>();
+  public shared ({ caller }) func adminRefundIcp(owner : Principal, amount : Nat, createdAtTime : Nat64) : async Result.Result<Nat, Text> {
+    if (caller.isAnonymous()) return #err("anonymous caller");
+    if (not isAdmin(caller)) return #err("not an admin");
+    if (amount == 0) return #err("zero amount");
+    let key = owner.toText() # "/" # amount.toText() # "/" # createdAtTime.toText();
+    switch (refundsSent.get(key)) { case (?block) return #ok(block); case null {} };
+    // Default-account ICP moves under these guards (staging, drains, harvest
+    // claims); hold them so the headroom check can't race a saga.
+    if (lpDrainInFlight or groupSwapInFlight or harvestInFlight) return #err("LP operation in flight; retry");
+    lpDrainInFlight := true;
+    harvestInFlight := true;
+    func release() { lpDrainInFlight := false; harvestInFlight := false };
+
+    let icpLedger : ICRC1.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
+    let balance = try {
+      await icpLedger.icrc1_balance_of({ owner = Principal.fromActor(self); subaccount = null });
+    } catch (e) { release(); return #err("icp ledger unreachable (balance): " # e.message()) };
+    let fee = icpLedgerFee();
+    if (balance < amount + fee + pendingHarvestIcp) {
+      release();
+      return #err(
+        "refund would dip into harvest ICP: balance " # balance.toText() # " < amount + fee " # fee.toText()
+        # " + pendingHarvestIcp " # pendingHarvestIcp.toText() # " (a retry of a refund that already landed can also hit this; check the ledger)"
+      );
+    };
+    let sent = try {
+      await icpLedger.icrc1_transfer({
+        from_subaccount = null;
+        to = { owner = Principal.fromActor(self); subaccount = ?Subaccount.ofPrincipal(owner) };
+        amount;
+        fee = ?fee;
+        memo = null;
+        created_at_time = ?createdAtTime;
+      });
+    } catch (e) {
+      release();
+      return #err("icp ledger unreachable (transfer): " # e.message() # "; retry with the same createdAtTime");
+    };
+    release();
+    switch (sent) {
+      case (#Ok block) {
+        refundsSent.add(key, block);
+        log(#info, #admin, "adminRefundIcp " # owner.toText() # " " # amount.toText() # " e8s -> block " # block.toText(), ?caller);
+        #ok(block);
+      };
+      case (#Err(#Duplicate { duplicate_of })) { refundsSent.add(key, duplicate_of); #ok(duplicate_of) };
+      case (#Err err) { #err("refund failed: " # debug_show err) };
+    };
+  };
+
   // Admin-invoked harvest trigger (US18). Runs the harvest saga and returns the
   // event it just recorded (or a synthesised no-op event if the saga was a
   // guarded no-op). Same admin gating as the other admin-* surfaces.
@@ -6254,6 +6375,9 @@ persistent actor class Unicycle(
         #adminRemoveCanister : Any;
         #adminListTunables : Any;
         #adminSetPendingHarvestIcp : Any;
+        #adminRefundIcp : Any;
+        #adminListAutoSuspended : Any;
+        #adminRestoreAutoSuspended : Any;
         #adminSetTunable : Any;
         #adminSnsDeregister : Any;
         #adminSnsRunDepositCheck : Any;
@@ -6364,8 +6488,8 @@ persistent actor class Unicycle(
         or #adminHarvestLpRewards _ or #adminSubmitSnsTestMotion _ or #adminSnsSetup _
         or #adminSnsRunDepositCheck _ or #adminSnsRunReportCheck _
         or #adminSnsRunDrainAlertCheck _
-        or #adminRemoveCanister _ or #adminSnsDeregister _
-        or #adminSetPendingHarvestIcp _ or #adminSetTunable _
+        or #adminRemoveCanister _ or #adminRestoreAutoSuspended _ or #adminSnsDeregister _
+        or #adminSetPendingHarvestIcp _ or #adminRefundIcp _ or #adminSetTunable _
       ) { isAdmin(caller) };
 
       // SNS governance-only execute twins: legitimate callers are governance

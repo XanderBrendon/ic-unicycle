@@ -22,6 +22,7 @@ import { useLpPoolBalances } from '../canisters/useLpPoolBalances';
 import { parseDecimalAmount } from '../wallet/format';
 import { AdminTrends } from './AdminTrends';
 import { AdminLogs } from './AdminLogs';
+import { AdminAutoSuspended } from './AdminAutoSuspended';
 import type { AdminTab } from '../router';
 import type {
   AdminLoyaltyInfo,
@@ -892,6 +893,8 @@ export function Admin({ identity, tab, onTabChange }: AdminProps) {
           </Panel>
         </div>
       </div>
+
+      <AdminAutoSuspended identity={identity} onRestored={() => trackedTable.refresh()} />
 
       {/* all tracked + recent top-ups */}
       <Panel

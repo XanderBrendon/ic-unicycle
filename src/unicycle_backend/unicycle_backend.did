@@ -71,9 +71,14 @@ type Unicycle =
    adminGetTimerInfo: () -> (Result_17) query;
    adminHarvestLpRewards: () -> (Result_16);
    adminListTracked: (arg: AdminPageArg) -> (Result_15) query;
+   adminListAutoSuspended: () -> (Result_AdminListAutoSuspended) query;
    adminListTopUps: (arg: AdminPageArg) -> (Result_14) query;
    adminRemoveCanister: (owner: principal, canisterId: principal) -> (Result_25);
+   adminRestoreAutoSuspended: (owner: principal, canisterId: principal) ->
+    (Result_AdminRestoreAutoSuspended);
    adminListTunables: () -> (Result_26) query;
+   adminRefundIcp: (owner: principal, amount: nat, createdAtTime: nat64) ->
+    (Result_9);
    adminSetPendingHarvestIcp: (amount: nat) -> (Result_3);
    adminSetTunable: (key: text, value: opt nat) -> (Result_27);
    adminSnsRunDepositCheck: (governance: principal) -> (Result_13);
@@ -743,6 +748,24 @@ type AdminTrackedRow =
    latestReading: opt CycleReading;
    owner: principal;
  };
+type AdminSuspendedRow =
+ record {
+   canisterId: principal;
+   consecutiveFailures: nat;
+   lastError: opt record {
+                    at: nat;
+                    message: text;
+                  };
+   nickname: opt text;
+   owner: principal;
+   suspendedAt: nat;
+   suspendedUntil: nat;
+ };
+type Result_AdminListAutoSuspended =
+ variant {
+   err: AdminError;
+   ok: vec AdminSuspendedRow;
+ };
 type AdminTopUpRow =
  record {
    canisterId: principal;
@@ -842,6 +865,18 @@ type AdminError =
  variant {
    anonymous;
    notAdmin;
+ };
+type AdminRestoreError =
+ variant {
+   anonymous;
+   notAdmin;
+   notAutoSuspended;
+   notTracked;
+ };
+type Result_AdminRestoreAutoSuspended =
+ variant {
+   err: AdminRestoreError;
+   ok;
  };
 type AdminRemoveCanisterError =
  variant {

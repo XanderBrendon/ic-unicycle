@@ -90,6 +90,14 @@ test("two failed reads then three failed top-ups trips at five", func() {
   assert FailureStreak.trips(n, 5);
 });
 
+test("autoSuspendedUntil: suspended with the streak at the threshold", func() {
+  assert FailureStreak.autoSuspendedUntil(suspended, 5, 5) == ?123_456;
+  assert FailureStreak.autoSuspendedUntil(suspended, 7, 5) == ?123_456;
+  assert FailureStreak.autoSuspendedUntil(suspended, 4, 5) == null; // manual suspension
+  assert FailureStreak.autoSuspendedUntil(live, 5, 5) == null; // not suspended
+  assert FailureStreak.autoSuspendedUntil(suspended, 5, 0) == null; // kill switch
+});
+
 // A deferred top-up in the middle of a failing run neither helps nor hurts.
 test("a deferred top-up does not break a failing run", func() {
   var n = 4;

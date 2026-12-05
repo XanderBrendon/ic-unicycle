@@ -61,4 +61,18 @@ module {
   public func trips(next : Nat, threshold : Nat) : Bool {
     threshold > 0 and next >= threshold;
   };
+
+  // The suspension deadline if this entry was AUTO-suspended, else null. Nothing
+  // stores why an entry is suspended, but the streak tells: auto-suspension
+  // fires at the threshold, a suspended entry scores only #neutral so the
+  // streak stays there, and only lifting the suspension clears it. A manual
+  // suspension never reaches the threshold (it would have auto-suspended
+  // first). Raising the threshold later hides older auto-suspensions; 0 hides
+  // all of them.
+  public func autoSuspendedUntil(cfg : Types.CanisterConfig, streak : Nat, threshold : Nat) : ?Nat {
+    switch (cfg.suspendedUntil) {
+      case (?until) { if (trips(streak, threshold)) { ?until } else { null } };
+      case null { null };
+    };
+  };
 }

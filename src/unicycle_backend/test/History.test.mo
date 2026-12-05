@@ -1,5 +1,6 @@
 import { test } "mo:test";
 import History "../lib/History";
+import Types "../types";
 
 func ok(t : Nat, b : Nat) : { recordedAt : Nat; result : { #ok : Nat; #err : Text } } { { recordedAt = t; result = #ok b } };
 func er(t : Nat) : { recordedAt : Nat; result : { #ok : Nat; #err : Text } } { { recordedAt = t; result = #err "x" } };
@@ -21,6 +22,24 @@ test("okBal", func() {
 test("latestOk = first #ok (newest-first)", func() {
   switch (History.latestOk([er(10), ok(9, 50), ok(8, 40)])) { case (?r) { assert History.okBal(r) == 50 }; case null { assert false } };
   assert History.latestOk([er(1)]) == null;
+});
+
+func tu(t : Nat, result : { #ok : Nat; #err : Text; #deferred : Text }) : Types.TopUp {
+  { attemptedAt = t; amount = 1; result; swap = null; serviceFee = 0; feeError = null; rebateApplied = 0 };
+};
+
+test("latestFailure = newest #err across top-ups and reads", func() {
+  // top-up error newer than the read error
+  switch (History.latestFailure([tu(30, #ok 1), tu(20, #err "pool down")], [er(10)])) {
+    case (?f) { assert f.at == 20 and f.message == "pool down" };
+    case null { assert false };
+  };
+  // read error newer; a deferred top-up is not a failure
+  switch (History.latestFailure([tu(30, #deferred "queued"), tu(5, #err "old")], [ok(40, 1), er(25)])) {
+    case (?f) { assert f.at == 25 and f.message == "x" };
+    case null { assert false };
+  };
+  assert History.latestFailure([tu(1, #ok 1)], [ok(2, 1)]) == null;
 });
 
 test("oldestOkSince = last in-window #ok", func() {

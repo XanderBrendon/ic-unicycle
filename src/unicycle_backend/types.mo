@@ -594,6 +594,26 @@ module {
     latestReading : ?CycleReading;   // newest #ok reading, if any — drives the health badge
   };
 
+  // One AUTO-suspended entry for the admin restore panel (2026-12 ICPSwap
+  // outage). Built fresh per query, never stored. `suspendedAt` is derived
+  // from the deadline: exact unless the owner pressed Extend afterwards.
+  public type AdminSuspendedRow = {
+    owner : Principal;
+    canisterId : Principal;
+    nickname : ?Text;
+    suspendedAt : Nat;
+    suspendedUntil : Nat;            // auto-removal deadline
+    consecutiveFailures : Nat;
+    lastError : ?{ at : Nat; message : Text };
+  };
+
+  public type AdminRestoreError = {
+    #anonymous;
+    #notAdmin;
+    #notTracked;
+    #notAutoSuspended;               // not suspended, or suspended by the owner
+  };
+
   public type AdminTopUpRow = {
     owner : Principal;
     canisterId : Principal;

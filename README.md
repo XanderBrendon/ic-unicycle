@@ -32,7 +32,7 @@ The local Internet Identity frontend is served at `http://id.ai.localhost:8000` 
 
 ```bash
 icp identity default <your-identity>   # confirm you're not using the anonymous identity
-icp deploy -e ic                       # deploy to the `ic` environment (mainnet)
+icp deploy -e production               # backend + frontend to mainnet (ids in .icp/data/mappings/production.ids.json)
 ```
 
 ## Project layout

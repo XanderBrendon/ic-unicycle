@@ -29,4 +29,11 @@ module {
 
   // server-side 60-day suspension cap; `now` is ns-since-epoch.
   public func suspendDeadline(now : Nat) : Nat { now + 60 * Durations.DAY_NS };
+
+  // When a suspension was set (or last extended), recovered from its deadline —
+  // the deadline is all a suspension stores. Saturates at 0.
+  public func suspendedAt(deadline : Nat) : Nat {
+    let window = suspendDeadline(0);
+    if (deadline > window) { deadline - window : Nat } else { 0 };
+  };
 }
