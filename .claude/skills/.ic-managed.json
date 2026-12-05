@@ -23,8 +23,10 @@
   "migrating-motoko-actors": "sha256:aa69f75a92bcaa642ade5fe8b1855bd64794b3dc689b5c981fdeb5f08285ac8a",
   "migrating-to-moc-2": "sha256:58d19f4c0dd3b6c7db8f644bfc21bc40e2cff3c90911428d358c987813ffa585",
   "mops-cli": "sha256:0dea42f9f988adfe2eeb68604c7ccd745cc8f101944c9f071bc6ee8aefd15421",
+  "motoko-commandments": "sha256:69c71ae6f36653174bf431044355dbcbd7676ca01fa798f0291f8cd24e9fac0a",
   "multi-canister": "sha256:c110d4302a29f078fa09ce2617e9eca10b196f2da8831f7c020037fba0919dcf",
   "organization-sign-in": "sha256:21f1efb69188a491a4da2606c6447fcbf580e1d0316bda043444ebf76aa3e476",
+  "pwa-ready-app": "sha256:895b824f8580df36bcde5eaab0889dbec62b7e8b41a41a7485ad5e7c1d089df1",
   "reviewing-motoko": "sha256:68bba66145d1f2201d42d730911417d0b188800c01b15939d7b6fa34dbf1b404",
   "service-discoverability": "sha256:ab5e4ef04364c18a8e1db264d677e3763578d64d116b58e6d81c6b67cc3a88c2",
   "single-sign-in": "sha256:b07722d6a6a7fd467276007d066c81f8b89cf07b1a4eaf598373036eb101464f",
@@ -35,9 +37,9 @@
   "threshold-signatures": "sha256:3a4fef9a1f6ee5a08f5686184098c64bb4c5a6713846df64ccc742a9f8fd1907",
   "troubleshooting-motoko-migrations": "sha256:93b2dba370aba09145f4714d5ab1620e8de63a78fbf0a59454a4aa5c6ed1981e",
   "user-attributes": "sha256:ab85ab6236d1bfeea20c4ba0f51d4abb0c116b9ebb0f9880d8b04348cd982d2e",
-  "user-notifications": "sha256:4224a6842e291f002b0afd3e2e50cf41a6b45086f9a7626ef531a6a4ebff7b7f",
-  "user-sign-in": "sha256:d7562665a1abd87204e71954678a63faada91f86762a356df989d24e50600a75",
+  "user-notifications": "sha256:e7bfc332beda611e0b314ef87e83d0be05b78f534c6f44522d1803172e234dd9",
+  "user-sign-in": "sha256:af50d787eab2d0c9d9d6df458629352991ab0bccac46f181c113e98efec56a79",
   "vetkeys": "sha256:05c84998b5262eed1b81e494f7b26eee2ebd74d007ec971fe06217e2c752765a",
   "wallet-integration": "sha256:0fb769baffc09e2044b6086f36bc8bad2dde245191e2fb6e765efe03a668937c",
-  "writing-motoko": "sha256:c3a49b52ae81fb36d2c43c3444dc4e8df8ce3e4975847b02635dfcfe6f40653a"
+  "writing-motoko": "sha256:c9a39a1e76b3c7dc39fa084907009b45c4a4ddc3e9db0b8164c923070a018be4"
 }

@@ -97,6 +97,17 @@ persistent actor class IcpSwapPoolStub() = self {
   // balance by `claim`. token0 = ICP, token1 = TCYCLES.
   let pendingFees : Map.Map<Nat, { token0 : Nat; token1 : Nat }> = Map.empty();
 
+  // Pause switch, mirroring the mainnet pool: while `available` is false every
+  // update traps (upstream `_assertAccessible`) but queries keep answering.
+  // The whitelist is always empty here. `trapDeposits` makes `depositFrom`
+  // trap even though the pool reports available: `#beforePull` models a pool
+  // pausing between the backend's availability probe and its deposit,
+  // `#afterPull` a trap once the ICRC-2 pull has already committed.
+  var available : Bool = true;
+  var trapDeposits : { #off; #beforePull; #afterPull } = #off;
+
+  func assertAccessible() { assert available };
+
   func getBalance(caller : Principal, token : Text) : Nat {
     switch (Map.get(balances, Principal.compare, caller)) {
       case null { 0 };
@@ -219,6 +230,8 @@ persistent actor class IcpSwapPoolStub() = self {
     #ok : Nat;
     #err : Error;
   } {
+    assertAccessible();
+    assert trapDeposits != #beforePull;
     if (args.token != ICP_LEDGER and args.token != TCYCLES_LEDGER) {
       return #err(#UnsupportedToken(args.token));
     };
@@ -238,6 +251,7 @@ persistent actor class IcpSwapPoolStub() = self {
     };
     switch (result) {
       case (#Ok _) {
+        assert trapDeposits != #afterPull; // the pull above has committed
         addBalance(caller, args.token, args.amount);
         #ok(args.amount);
       };
@@ -249,6 +263,7 @@ persistent actor class IcpSwapPoolStub() = self {
     #ok : Nat;
     #err : Error;
   } {
+    assertAccessible();
     let amountIn = switch (Nat.fromText(args.amountIn)) {
       case null { return #err(#InternalError("invalid amountIn")) };
       case (?n) { n };
@@ -275,6 +290,7 @@ persistent actor class IcpSwapPoolStub() = self {
   public shared ({ caller }) func withdrawToSubaccount(
     args : WithdrawToSubaccountArgs,
   ) : async { #ok : Nat; #err : Error } {
+    assertAccessible();
     if (args.token != ICP_LEDGER and args.token != TCYCLES_LEDGER) {
       return #err(#UnsupportedToken(args.token));
     };
@@ -308,6 +324,7 @@ persistent actor class IcpSwapPoolStub() = self {
   // pool (which keys positions by `Nat`). Consumes value-matched amounts and
   // auto-refunds the excess side, like the real pool's full-range add.
   public shared ({ caller }) func mint(args : MintArgs) : async { #ok : Nat; #err : Error } {
+    assertAccessible();
     let a0 = switch (Nat.fromText(args.amount0Desired)) { case null { return #err(#InternalError("invalid amount0")) }; case (?n) { n } };
     let a1 = switch (Nat.fromText(args.amount1Desired)) { case null { return #err(#InternalError("invalid amount1")) }; case (?n) { n } };
     let consumed = switch (await consumeMatched(caller, a0, a1)) {
@@ -325,6 +342,7 @@ persistent actor class IcpSwapPoolStub() = self {
   // proxy; the backend ignores this value either way. Consumes value-matched
   // amounts and auto-refunds the excess side, like the real pool.
   public shared ({ caller }) func increaseLiquidity(args : IncreaseLiquidityArgs) : async { #ok : Nat; #err : Error } {
+    assertAccessible();
     let pos = switch (Map.get(positions, Nat.compare, args.positionId)) {
       case null { return #err(#InternalError("unknown position: " # Nat.toText(args.positionId))) };
       case (?p) { p };
@@ -349,6 +367,7 @@ persistent actor class IcpSwapPoolStub() = self {
     #ok : { amount0 : Nat; amount1 : Nat };
     #err : Error;
   } {
+    assertAccessible();
     let pending = switch (Map.get(pendingFees, Nat.compare, args.positionId)) {
       case null { { token0 = 0; token1 = 0 } };
       case (?p) { p };
@@ -365,6 +384,16 @@ persistent actor class IcpSwapPoolStub() = self {
   public func bootstrapClaimable(positionId : Nat, amount0 : Nat, amount1 : Nat) : async () {
     Map.add(pendingFees, Nat.compare, positionId, { token0 = amount0; token1 = amount1 });
   };
+
+  public query func getAvailabilityState() : async { available : Bool; whiteList : [Principal] } {
+    { available; whiteList = [] };
+  };
+
+  // Diagnostic — pause/unpause the pool, as ICPSwap does on mainnet.
+  public func setAvailable(b : Bool) : async () { available := b };
+
+  // Diagnostic — make depositFrom trap while the pool still reports available.
+  public func setTrapDeposits(mode : { #off; #beforePull; #afterPull }) : async () { trapDeposits := mode };
 
   // Diagnostic — peek at a position's recorded balances.
   public query func positionOf(id : Nat) : async ?{ token0 : Nat; token1 : Nat; owner : Principal } {

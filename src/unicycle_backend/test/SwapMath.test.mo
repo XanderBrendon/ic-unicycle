@@ -1,4 +1,5 @@
 import { test } "mo:test";
+import Principal "mo:core/Principal";
 import SwapMath "../lib/SwapMath";
 
 test("proportionalShare floors; group==0 -> 0", func() {
@@ -50,6 +51,15 @@ test("chooseRoute: pool err + rate ok -> mint iff xpe>0 else none", func() {
 test("chooseRoute: rate err + pool ok -> swap; both err -> none", func() {
   switch (SwapMath.chooseRoute(#ok 10, #err "cmc", 100)) { case (#swap) {}; case _ { assert false } };
   switch (SwapMath.chooseRoute(#err "p", #err "c", 100)) { case (#none _) {}; case _ { assert false } };
+});
+
+test("poolUsableBy: available, or paused but caller whitelisted", func() {
+  let me = Principal.fromText("2ccdl-vaaaa-aaaan-q6h5a-cai");
+  let other = Principal.fromText("rkp4c-7iaaa-aaaaa-aaaca-cai");
+  assert SwapMath.poolUsableBy({ available = true; whiteList = [] }, me);
+  assert not SwapMath.poolUsableBy({ available = false; whiteList = [] }, me);
+  assert not SwapMath.poolUsableBy({ available = false; whiteList = [other] }, me);
+  assert SwapMath.poolUsableBy({ available = false; whiteList = [other, me] }, me);
 });
 
 test("splitWithRemainder sums to total; last absorbs remainder", func() {

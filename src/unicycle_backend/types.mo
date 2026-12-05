@@ -843,6 +843,16 @@ module {
   // produces.
   public type ResolutionEntry = (Principal, Principal, SwapResolution);
 
+  // `runGroupSwap`'s result. `mintFallback` = participants the pool refused
+  // (quote or deposit failure) while their ICP was still in their subaccount;
+  // the orchestrator re-routes them through the direct-mint saga and they get
+  // no entry in `resolutions`. `fallbackReason` is the pool error ("" if none).
+  public type GroupSwapResult = {
+    resolutions : [ResolutionEntry];
+    mintFallback : [SwapDemand];
+    fallbackReason : Text;
+  };
+
   public type SnsFunctionSpec = { name : Text; description : Text; target : Text; validator : Text };
 
 }

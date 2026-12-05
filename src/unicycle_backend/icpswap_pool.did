@@ -26,6 +26,10 @@
 //     add and AUTO-REFUND the excess side to the caller's default ledger
 //     account (net of one ledger fee; a sub-fee excess stays in the pool
 //     balance).
+//   * Pausing: while `getAvailabilityState().available` is false, every
+//     update method traps (`_assertAccessible`) for callers not in
+//     `whiteList`, but queries — `quote` included — keep answering. Verified
+//     during the 2026-12 outage (`depositFrom` trapped at SwapPool.mo:624).
 
 type PoolToken = record {
   address : text;     // ICRC ledger principal id as text
@@ -100,4 +104,5 @@ service : {
   increaseLiquidity : (IncreaseLiquidityArgs) -> (Result_Nat);
   claim : (ClaimArgs) -> (variant { ok : record { amount0 : nat; amount1 : nat }; err : Error });
   refreshIncome : (nat) -> (variant { ok : record { tokensOwed0 : nat; tokensOwed1 : nat }; err : Error }) query;
+  getAvailabilityState : () -> (record { available : bool; whiteList : vec principal }) query;
 };

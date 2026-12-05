@@ -59,6 +59,11 @@ type IcpSwapPoolStub =
                                           err: Error;
                                           ok: nat;
                                         });
+   getAvailabilityState: () ->
+    (record {
+       available: bool;
+       whiteList: vec principal;
+     }) query;
    increaseLiquidity: (args: IncreaseLiquidityArgs) ->
     (variant {
        err: Error;
@@ -82,6 +87,12 @@ type IcpSwapPoolStub =
                                  err: Error;
                                  ok: nat;
                                }) query;
+   setAvailable: (b: bool) -> ();
+   setTrapDeposits: (mode: variant {
+                             afterPull;
+                             beforePull;
+                             off;
+                           }) -> ();
    swap: (args: SwapArgs) -> (variant {
                                 err: Error;
                                 ok: nat;

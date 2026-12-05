@@ -14,6 +14,8 @@
 //     Σ(result) == total whenever Σweights > 0. Empty weights yield [].
 import Types "../types";
 import List "mo:core/List";
+import Array "mo:core/Array";
+import Principal "mo:core/Principal";
 
 module {
   public let OVER_PURCHASE_NUM : Nat = 110;
@@ -97,6 +99,14 @@ module {
         #none("rate sources unavailable — swap: " # sErr # "; cmc: " # mErr);
       };
     };
+  };
+
+  // Whether the pool's update methods will serve `caller`. A paused ICPSwap
+  // pool (`available = false`) traps every update from a non-whitelisted
+  // caller (`_assertAccessible`) while its queries — `quote` included — keep
+  // answering, so a quote alone cannot tell a paused pool from a live one.
+  public func poolUsableBy(state : { available : Bool; whiteList : [Principal] }, caller : Principal) : Bool {
+    state.available or state.whiteList.any(func(p : Principal) : Bool { Principal.equal(p, caller) });
   };
 
   // per-index shares of `total` weighted by `weights`; last index absorbs the

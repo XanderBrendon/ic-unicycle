@@ -291,6 +291,12 @@ persistent actor class Unicycle(
       #ok : { tokensOwed0 : Nat; tokensOwed1 : Nat };
       #err : IcpSwapPoolError;
     };
+    // Pause switch. While `available` is false the pool traps every update
+    // from a non-whitelisted caller, yet its queries still answer.
+    getAvailabilityState : shared query () -> async {
+      available : Bool;
+      whiteList : [Principal];
+    };
   } {
     actor (swapPoolId.toText());
   };
@@ -581,6 +587,10 @@ persistent actor class Unicycle(
   // verification — this encoding was confirmed against the mainnet CMC source.)
   // Protocol constant — the CMC mints only for this exact memo. Never settable.
   transient let MEMO_TOP_UP_CANISTER : Blob = Blob.fromArray([0x54 : Nat8, 0x50, 0x55, 0x50, 0x00, 0x00, 0x00, 0x00]);
+
+  // Lifetime of the swap saga's ICP approve to the pool. The pool pulls within
+  // seconds; an expired allowance reads as 0, which only blocks a refund.
+  transient let DEPOSIT_APPROVE_TTL_NS : Nat = 5 * 60 * 1_000_000_000;
 
   // 10% over-purchase applied to the aggregated swap *target* (the ratio lives
   // in `SwapMath.OVER_PURCHASE_NUM`/`_DEN`), which sizes `quotedInput` /
@@ -880,7 +890,9 @@ persistent actor class Unicycle(
     // and TCYCLES delivered into it. A swap-source `#err` outcome means the
     // ICP was recovered back to the subaccount (only fees leaked) — no debit
     // event; a mint-source `#err` with a contribution means the ICP is parked
-    // at the CMC, so the subaccount debit is real.
+    // at the CMC, so the subaccount debit is real. (Exception: a deposit leg
+    // whose staged ICP could not be refunded books no debit either; its `#err`
+    // text names the amount and where it sits.)
     switch (swap) {
       case (?s) {
         let consumed = switch (s.source, s.outcome) {
@@ -1377,6 +1389,19 @@ persistent actor class Unicycle(
     } catch (_) { 0 };
   };
 
+  // Will the pool serve our update calls right now? ICPSwap pauses a pool by
+  // flipping `available` off; its queries (`quote`, `refreshIncome`, …) keep
+  // answering while every update traps, so pool-mutating sagas check this
+  // before spending ledger fees on a deposit that cannot land.
+  func swapPoolUsable() : async { #ok; #err : Text } {
+    try {
+      let state = await icpSwapPool().getAvailabilityState();
+      if (SwapMath.poolUsableBy(state, Principal.fromActor(self))) { #ok } else {
+        #err("swap pool unavailable (paused by ICPSwap)");
+      };
+    } catch (e) { #err("swap pool unreachable (availability): " # e.message()) };
+  };
+
   // Probes the pool's `quote` for a seed `amountIn` and arithmetically
   // inverts to compute the input ICP that yields `targetTcyclesOut`. ICPSwap
   // V3 returns unspent input back on the swap itself, so a probe-and-invert
@@ -1386,6 +1411,12 @@ persistent actor class Unicycle(
     #err : Text;
   } {
     if (targetTcyclesOut == 0) return #ok 0;
+    // A paused pool still quotes, so without this the rate gate would pick a
+    // swap whose deposit then traps. An `#err` here routes the batch to mint.
+    switch (await swapPoolUsable()) {
+      case (#err msg) { return #err msg };
+      case (#ok) {};
+    };
     // Probe with a fixed 1 ICP (e8s). `quoteInvert` cancels the seed for the
     // pool's (near-linear) V3 quote, so the probe only needs to be ICP-scale
     // and within pool liquidity. Sizing it from the cycles-denominated target
@@ -1432,12 +1463,24 @@ persistent actor class Unicycle(
   // `share + 3 * icpLedgerFee()` (one fee on the staging transfer, one on the
   // approve, one on the pool's icrc2_transfer_from). Returns the amount
   // actually credited inside the pool on success.
+  //
+  // If the leg aborts after staging, the staged ICP is sent back to the
+  // owner's subaccount (`unstageIcp`) instead of being left in the backend's
+  // default account. `#err` = staging/approve failed (pool never called).
+  // `#poolFailed` = `depositFrom` failed: `refunded` says the ICP is back with
+  // the owner (so the caller may mint instead), `trapped` that the pool itself
+  // trapped or was unreachable rather than returning an error. `poolErr` is the
+  // pool's error alone; `reason` adds where the ICP is when it was not refunded.
   func prepareAndDepositIcp(owner : Principal, share : Nat) : async {
     #ok : Nat;
     #err : Text;
+    #poolFailed : { poolErr : Text; reason : Text; trapped : Bool; refunded : Bool };
   } {
     let icpLedger : ICRC1.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
     let icpLedger2 : ICRC2.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
+    // The refund decision reads this pool's allowance, so pin the pool for the
+    // whole leg — `setIcpSwapPool` may re-point `swapPoolId` across an await.
+    let poolId = swapPoolId;
     let stagingAmount : Nat = share + 2 * icpLedgerFee();
     let stageOutcome = try {
       let r = await icpLedger.icrc1_transfer({
@@ -1462,10 +1505,12 @@ persistent actor class Unicycle(
     let approveOutcome = try {
       let r = await icpLedger2.icrc2_approve({
         from_subaccount = null;
-        spender = { owner = swapPoolId; subaccount = null };
+        spender = { owner = poolId; subaccount = null };
         amount = share + icpLedgerFee();
         expected_allowance = null;
-        expires_at = null;
+        // Short-lived: an aborted leg would otherwise leave the pool a standing
+        // allowance over this account, which also holds harvest ICP.
+        expires_at = ?Nat64.fromNat(Int.abs(Time.now()) + DEPOSIT_APPROVE_TTL_NS);
         fee = ?icpLedgerFee();
         memo = null;
         created_at_time = null;
@@ -1478,22 +1523,102 @@ persistent actor class Unicycle(
       #err("icp ledger unreachable (approve): " # e.message());
     };
     switch (approveOutcome) {
-      case (#err msg) { return #err msg };
+      // No depositFrom was issued, so the pool cannot have pulled anything.
+      case (#err msg) { return #err(msg # "; " # unstageNote(await unstageIcp(owner, share), share)) };
       case (#ok) {};
     };
-    let depositResult = try {
-      await icpSwapPool().depositFrom({
-        token = Tokens.ledgerCanisterId(#ICP).toText();
-        amount = share;
-        fee = icpLedgerFee();
-      });
+    if (not Principal.equal(poolId, swapPoolId)) {
+      // Re-pointed during the approve: the pool was never called.
+      return #err("swap pool re-pointed mid-deposit; " # unstageNote(await unstageIcp(owner, share), share));
+    };
+    let depositResult : { #ok : Nat; #err : Text; #trapped : Text } = try {
+      switch (
+        await icpSwapPool().depositFrom({
+          token = Tokens.ledgerCanisterId(#ICP).toText();
+          amount = share;
+          fee = icpLedgerFee();
+        })
+      ) {
+        case (#err e) { #err(Errors.pool(e, "depositFrom")) };
+        case (#ok credited) { #ok credited };
+      };
     } catch (e) {
-      return #err("swap pool unreachable (depositFrom): " # e.message());
+      #trapped("swap pool unreachable (depositFrom): " # e.message());
     };
-    switch (depositResult) {
-      case (#err e) { #err(Errors.pool(e, "depositFrom")) };
-      case (#ok credited) { #ok credited };
+    let (poolMsg, trapped) = switch (depositResult) {
+      case (#ok credited) { return #ok credited };
+      case (#err msg) { (msg, false) };
+      case (#trapped msg) { (msg, true) };
     };
+    // The pool credited nothing, but a trap after its transfer_from would
+    // still have moved the ICP. Refund only if the allowance proves it did not
+    // (pulling `share` spends `share + fee` of it); otherwise leave the funds
+    // for the operator rather than refund from a balance that may lack them.
+    if (not (await poolIcpAllowanceAtLeast(poolId, share + icpLedgerFee()))) {
+      return #poolFailed {
+        poolErr = poolMsg;
+        reason = poolMsg # "; staged ICP not refunded: the pool may have pulled it (" # share.toText() # " e8s)";
+        trapped;
+        refunded = false;
+      };
+    };
+    switch (await unstageIcp(owner, share)) {
+      case (#ok) { #poolFailed { poolErr = poolMsg; reason = poolMsg; trapped; refunded = true } };
+      case (#err why) {
+        #poolFailed { poolErr = poolMsg; reason = poolMsg # "; " # unstageNote(#err why, share); trapped; refunded = false };
+      };
+    };
+  };
+
+  // Return `share` of staged ICP from the backend's default account to the
+  // owner's subaccount. Staging left `share + fee` there after the approve fee
+  // (`share + 2·fee` if the approve failed before charging), so this transfer
+  // never draws on other funds in the default account. The owner nets three
+  // ledger fees for the aborted leg.
+  func unstageIcp(owner : Principal, share : Nat) : async { #ok; #err : Text } {
+    let icpLedger : ICRC1.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
+    try {
+      switch (
+        await icpLedger.icrc1_transfer({
+          from_subaccount = null;
+          to = {
+            owner = Principal.fromActor(self);
+            subaccount = ?Subaccount.ofPrincipal(owner);
+          };
+          amount = share;
+          fee = ?icpLedgerFee();
+          memo = null;
+          created_at_time = null;
+        })
+      ) {
+        case (#Ok _) { #ok };
+        case (#Err err) { #err("refund failed: " # debug_show err) };
+      };
+    } catch (e) { #err("icp ledger unreachable (refund): " # e.message()) };
+  };
+
+  func unstageNote(r : { #ok; #err : Text }, share : Nat) : Text {
+    switch (r) {
+      case (#ok) { "staged ICP refunded" };
+      case (#err why) {
+        "staged ICP not refunded (" # why # "); " # share.toText() # " e8s held in the backend's default ICP account";
+      };
+    };
+  };
+
+  // Is the backend's ICP allowance to `poolId` still at least `expected`? An
+  // unreadable (or expired, which reads as 0) allowance counts as "no":
+  // callers use this to prove the pool did not pull funds, so doubt must not
+  // read as proof.
+  func poolIcpAllowanceAtLeast(poolId : Principal, expected : Nat) : async Bool {
+    let icpLedger2 : ICRC2.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
+    try {
+      let a = await icpLedger2.icrc2_allowance({
+        account = { owner = Principal.fromActor(self); subaccount = null };
+        spender = { owner = poolId; subaccount = null };
+      });
+      a.allowance >= expected;
+    } catch (_) { false };
   };
 
   // Returns the pool credit back to the owner's ICP subaccount on a swap
@@ -1519,10 +1644,17 @@ persistent actor class Unicycle(
 
   // The saga itself. Returns the per-participant resolutions as an
   // immutable array; the orchestrator walks them, retries the cycles-ledger
-  // withdraw per successful participant, and records each `TopUp`.
-  func runGroupSwap(initialDemand : [Types.SwapDemand]) : async [Types.ResolutionEntry] {
+  // withdraw per successful participant, and records each `TopUp`. Survivors
+  // the pool refuses before their ICP reaches it come back in `mintFallback`
+  // instead (see `Types.GroupSwapResult`).
+  func runGroupSwap(initialDemand : [Types.SwapDemand]) : async Types.GroupSwapResult {
     let resolutions = List.empty<Types.ResolutionEntry>();
-    if (initialDemand.size() == 0) return resolutions.toArray();
+    let mintFallback = List.empty<Types.SwapDemand>();
+    var fallbackReason : Text = "";
+    func result() : Types.GroupSwapResult {
+      { resolutions = resolutions.toArray(); mintFallback = mintFallback.toArray(); fallbackReason };
+    };
+    if (initialDemand.size() == 0) return result();
 
     // ---- Quote loop with affordability drop-out (decisions 4 & 5 step 2) ----
     var survivors : [Types.SwapDemand] = initialDemand;
@@ -1540,20 +1672,11 @@ persistent actor class Unicycle(
       let targetOut = SwapMath.overPurchaseTarget(groupDemand, survivors.size(), tcyclesLedgerFee());
       let quotedInput = switch (await quoteGroupSwap(targetOut)) {
         case (#err msg) {
-          // Whole-group quote failure: every survivor gets a quote-failed entry.
-          for (d in survivors.vals()) {
-            putResolution(
-              resolutions,
-              d.owner,
-              d.canisterId,
-              {
-                icpContribution = 0;
-                tcyclesDelivered = 0;
-                outcome = #err("group quote failed: " # msg);
-              },
-            );
-          };
-          return resolutions.toArray();
+          // Whole-group quote failure (pool paused or unreachable): no ICP has
+          // moved yet, so every survivor falls back to minting.
+          for (d in survivors.vals()) { mintFallback.add(d) };
+          fallbackReason := "group quote failed: " # msg;
+          return result();
         };
         case (#ok n) { n };
       };
@@ -1608,33 +1731,62 @@ persistent actor class Unicycle(
       };
       survivors := kept.toArray();
     };
-    if (survivors.size() == 0) return resolutions.toArray();
+    if (survivors.size() == 0) return result();
 
     // ---- Step 3: per-participant stage + approve + depositFrom ----
     type Staged = { demand : Types.SwapDemand; deposited : Nat };
     let deposited = List.empty<Staged>();
     let groupDemand = SwapMath.sumDeficits(survivors);
+    // Set once the pool traps or is unreachable on a deposit: the rest of the
+    // batch is minted for rather than staged into a pool that is down. A pool
+    // `#err` return is that participant's own failure and does not set it.
+    var poolDown = false;
     for (d in survivors.vals()) {
-      let share = SwapMath.proportionalShare(quotedInputIcp, d.deficit, groupDemand);
-      switch (await prepareAndDepositIcp(d.owner, share)) {
-        case (#err msg) {
-          putResolution(
-            resolutions,
-            d.owner,
-            d.canisterId,
-            {
-              icpContribution = 0;
-              tcyclesDelivered = 0;
-              outcome = #err msg;
-            },
-          );
-        };
-        case (#ok credited) {
-          deposited.add({ demand = d; deposited = credited });
+      if (poolDown) {
+        mintFallback.add(d);
+      } else {
+        let share = SwapMath.proportionalShare(quotedInputIcp, d.deficit, groupDemand);
+        switch (await prepareAndDepositIcp(d.owner, share)) {
+          case (#err msg) {
+            putResolution(
+              resolutions,
+              d.owner,
+              d.canisterId,
+              {
+                icpContribution = 0;
+                tcyclesDelivered = 0;
+                outcome = #err msg;
+              },
+            );
+          };
+          case (#poolFailed f) {
+            // This failure sends participants to the mint — itself when
+            // refunded, the rest of the batch when the pool trapped.
+            if (f.refunded or f.trapped) { fallbackReason := f.poolErr };
+            if (f.refunded) {
+              // ICP is back in the owner's subaccount, so minting can fund it.
+              mintFallback.add(d);
+            } else {
+              putResolution(
+                resolutions,
+                d.owner,
+                d.canisterId,
+                {
+                  icpContribution = 0;
+                  tcyclesDelivered = 0;
+                  outcome = #err(f.reason);
+                },
+              );
+            };
+            if (f.trapped) { poolDown := true };
+          };
+          case (#ok credited) {
+            deposited.add({ demand = d; deposited = credited });
+          };
         };
       };
     };
-    if (deposited.size() == 0) return resolutions.toArray();
+    if (deposited.size() == 0) return result();
 
     // ---- Step 4: single pool.swap call ----
     // amountIn = sum of actual depositedSurvivors' contributions. The floor
@@ -1684,7 +1836,7 @@ persistent actor class Unicycle(
           },
         );
       };
-      return resolutions.toArray();
+      return result();
     };
     let amountOut = switch (swapOutcome) {
       case (#err e) {
@@ -1708,7 +1860,7 @@ persistent actor class Unicycle(
             },
           );
         };
-        return resolutions.toArray();
+        return result();
       };
       case (#ok n) { n };
     };
@@ -1765,7 +1917,7 @@ persistent actor class Unicycle(
       putResolution(resolutions, s.demand.owner, s.demand.canisterId, outcome);
       i += 1;
     };
-    resolutions.toArray();
+    result();
   };
 
   // The direct-mint saga (US30). Routed to instead of `runGroupSwap` when the
@@ -2023,10 +2175,6 @@ persistent actor class Unicycle(
     let swapInput = await quoteGroupSwap(target);   // { #ok : Nat; #err : Text }
     let mintRate = await cmcCyclesPerE8s();          // { #ok : Nat; #err : Text }
     let route = SwapMath.chooseRoute(swapInput, mintRate, target);
-    let source : { #swap; #mint } = switch (route) {
-      case (#mint _) { #mint };
-      case _ { #swap };
-    };
     let routeLabel = switch (route) {
       case (#mint _) { "mint" };
       case (#swap) { "swap" };
@@ -2049,10 +2197,41 @@ persistent actor class Unicycle(
       return;
     };
     groupSwapInFlight := true;
+    // Swap-route participants the saga handed back and that were then minted
+    // for — their funding legs record `source = #mint` (see `sourceOf`).
+    var mintFallback : [Types.SwapDemand] = [];
     let resolutions : [Types.ResolutionEntry] = try {
       switch (route) {
         case (#mint xpe) { await runGroupMint(demandArr, xpe) };
-        case (#swap) { await runGroupSwap(demandArr) };
+        case (#swap) {
+          let saga = await runGroupSwap(demandArr);
+          if (saga.mintFallback.size() == 0) { saga.resolutions } else {
+            // The pool refused these participants before their ICP reached it
+            // (paused mid-firing, a deposit trap): mint for them instead.
+            let xpe = switch (mintRate) { case (#ok r) { r }; case (#err _) { 0 } };
+            if (xpe > 0) {
+              log(#warn, #swap, saga.fallbackReason # " — minting for " # saga.mintFallback.size().toText() # " participant(s) instead", null);
+              mintFallback := saga.mintFallback;
+              saga.resolutions.concat(await runGroupMint(saga.mintFallback, xpe));
+            } else {
+              let mintErr = switch (mintRate) { case (#err e) { e }; case (#ok _) { "cmc rate zero" } };
+              let buf = List.fromArray<Types.ResolutionEntry>(saga.resolutions);
+              for (d in saga.mintFallback.vals()) {
+                putResolution(
+                  buf,
+                  d.owner,
+                  d.canisterId,
+                  {
+                    icpContribution = 0;
+                    tcyclesDelivered = 0;
+                    outcome = #err(saga.fallbackReason # "; mint fallback unavailable: " # mintErr);
+                  },
+                );
+              };
+              buf.toArray();
+            };
+          };
+        };
         case (#none msg) {
           // Neither rate source reachable — no saga runs; synthesise a
           // rate-unavailable `#err` for every participant.
@@ -2092,6 +2271,22 @@ persistent actor class Unicycle(
     };
     groupSwapInFlight := false;
 
+    // Funding source per participant: the batch route, except swap-route
+    // participants the saga handed to the mint fallback.
+    func sourceOf(d : Types.SwapDemand) : { #swap; #mint } {
+      switch (route) {
+        case (#mint _) { #mint };
+        case _ {
+          let minted = mintFallback.any(
+            func(m : Types.SwapDemand) : Bool {
+              Principal.equal(m.owner, d.owner) and Principal.equal(m.canisterId, d.canisterId);
+            }
+          );
+          if (minted) { #mint } else { #swap };
+        };
+      };
+    };
+
     // ---- Per-participant retry + record ----
     // Every demand pair carries Pass 1's per-pair flag set; the in-flight
     // guard the original retry checked was a self-check that would always
@@ -2099,6 +2294,7 @@ persistent actor class Unicycle(
     // `inFlightRemove` AFTER `recordTopUp` to keep `removeCanister` blocked
     // through the entire write window.
     label retryLoop for (demand in demandArr.vals()) {
+      let source = sourceOf(demand);
       let resolution = switch (
         findResolution(resolutions, demand.owner, demand.canisterId)
       ) {
@@ -2518,6 +2714,13 @@ persistent actor class Unicycle(
       lpDrainInFlight := false;
       return;
     };
+    // A paused pool would trap the deposits after we paid their approve fees.
+    // Skip silently: an `#err` event every sweep would churn the capped
+    // lpHistory (as `runHarvestGated` avoids), and the next sweep retries.
+    switch (await swapPoolUsable()) {
+      case (#err _) { lpDrainInFlight := false; return };
+      case (#ok) {};
+    };
     let event = await drainIntoLp(balance, pendingHarvestIcp, Int.abs(Time.now()));
     recordLpEvent(event);
     lpDrainInFlight := false;
@@ -2712,6 +2915,8 @@ persistent actor class Unicycle(
   // harvests. `runHarvest` re-reads the position and reclaims the guard itself.
   func runHarvestGated() : async () {
     let positionId = switch (lpPositionId) { case (?id) id; case null { return } };
+    // A paused pool would trap the claim: skip silently, for the same reason.
+    switch (await swapPoolUsable()) { case (#err _) { return }; case (#ok) {} };
     if (settings.harvestThresholdTcycles > 0) {
       switch (await harvestPendingMeetsThreshold(positionId)) {
         case (#meets) {};
@@ -5849,6 +6054,13 @@ persistent actor class Unicycle(
     // design, D4). Released on every return path below.
     if (lpDrainInFlight or groupSwapInFlight) return #ok(fundErr("LP operation in flight; retry", 0, 0));
     lpDrainInFlight := true;
+
+    // Before pulling the admin's funds: a paused pool would only park them in
+    // the fee pool.
+    switch (await swapPoolUsable()) {
+      case (#err msg) { lpDrainInFlight := false; return #ok(fundErr(msg, 0, 0)) };
+      case (#ok) {};
+    };
 
     // Step 0: pull the admin's TCYCLES from their wallet into the fee pool
     // (backend default account). The transfer_from fee is paid by the admin's
