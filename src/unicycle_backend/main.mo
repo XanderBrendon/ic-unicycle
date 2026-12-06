@@ -694,8 +694,8 @@ persistent actor class Unicycle(
   // a recurringTimer, so it fires every interval regardless of whether the prior
   // firing finished; without this, a sweep that outruns the interval (or a tight
   // `cycleCheckIntervalSeconds`) re-enters while suspended and doubles the
-  // blackhole reads. Transient — like the harvest/lpDrain guards, a trap
-  // mid-sweep leaves it set until the next upgrade (controller-only) resets it.
+  // blackhole reads. Transient; `performCycleCheck` clears it in a `finally`,
+  // so a throw or trap mid-sweep can't leave it set.
   transient var cycleCheckInFlight : Bool = false;
 
   // Per-root guard for the proposal-submitting SNS checks (ASYNC-1). Each
@@ -1415,11 +1415,17 @@ persistent actor class Unicycle(
   // before spending ledger fees on a deposit that cannot land.
   func swapPoolUsable() : async { #ok; #err : Text } {
     try {
-      let state = await icpSwapPool().getAvailabilityState();
+      let state = await poolAvailabilityState();
       if (SwapMath.poolUsableBy(state, Principal.fromActor(self))) { #ok } else {
         #err("swap pool unavailable (paused by ICPSwap)");
       };
     } catch (e) { #err("swap pool unreachable (availability): " # e.message()) };
+  };
+
+  // Its own message: a pool reply that fails to decode traps in the callback,
+  // which the catch above could not see; here it arrives as a reject.
+  func poolAvailabilityState() : async { available : Bool; whiteList : [Principal] } {
+    await icpSwapPool().getAvailabilityState();
   };
 
   // Probes the pool's `quote` for a seed `amountIn` and arithmetically
@@ -1692,7 +1698,10 @@ persistent actor class Unicycle(
       // leaves the post-withdraw TCYCLES balance below the cycles-ledger retry
       // amount + fee, even after a successful swap.
       let targetOut = SwapMath.overPurchaseTarget(groupDemand, survivors.size(), tcyclesLedgerFee());
-      let quotedInput = switch (await quoteGroupSwap(targetOut)) {
+      let quote = try { await quoteGroupSwap(targetOut) } catch (e) {
+        #err("swap pool quote failed: " # e.message());
+      };
+      let quotedInput = switch (quote) {
         case (#err msg) {
           // Whole-group quote failure (pool paused or unreachable): no ICP has
           // moved yet, so every survivor falls back to minting.
@@ -1924,7 +1933,7 @@ persistent actor class Unicycle(
             };
           };
           case (#err e) {
-            log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # share.toText() # " TCYCLES left credited to the backend inside the ICPSwap pool (" # Errors.pool(e, "withdrawToSubaccount") # ")", null);
+            log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # NumFmt.tcyclesE12s(share) # " left credited to the backend inside the ICPSwap pool (" # Errors.pool(e, "withdrawToSubaccount") # ")", null);
             {
               icpContribution = s.deposited;
               tcyclesDelivered = 0;
@@ -1933,7 +1942,7 @@ persistent actor class Unicycle(
           };
         };
       } catch (e) {
-        log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # share.toText() # " TCYCLES left credited to the backend inside the ICPSwap pool (swap pool unreachable (withdrawToSubaccount): " # e.message() # ")", null);
+        log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # NumFmt.tcyclesE12s(share) # " left credited to the backend inside the ICPSwap pool (swap pool unreachable (withdrawToSubaccount): " # e.message() # ")", null);
         {
           icpContribution = s.deposited;
           tcyclesDelivered = 0;
@@ -2085,7 +2094,7 @@ persistent actor class Unicycle(
     if (stuck.token == "cycles") {
       "minted " # stuck.amount.toText() # " cycles but the deposit failed (held in the backend's cycle balance)";
     } else {
-      let amount = if (stuck.token == "ICP") { stuck.amount.toText() # " e8s ICP" } else { stuck.amount.toText() # " " # stuck.token };
+      let amount = if (stuck.token == "ICP") { stuck.amount.toText() # " e8s ICP" } else { NumFmt.tcyclesE12s(stuck.amount) # " TCYCLES" };
       amount # " left credited to the backend inside the ICPSwap pool";
     };
   };
@@ -3172,8 +3181,9 @@ persistent actor class Unicycle(
 
   // Timer entry point: the sweep plus bookkeeping that must happen once per
   // firing (completion timestamp, metrics snapshot, start/complete log lines).
-  // A trap inside the sweep skips the snapshot + completion line — a missing
-  // "complete" entry after a "started" one is itself the failure signal.
+  // A throw or trap inside the sweep skips the snapshot + completion line and
+  // logs "cycle check aborted"; `finally` still clears the flag, else every
+  // later firing would skip until an upgrade.
   func performCycleCheck() : async () {
     if (cycleCheckInFlight) {
       log(#info, #timer, "cycle check still in progress; skipping this firing", null);
@@ -3181,11 +3191,16 @@ persistent actor class Unicycle(
     };
     cycleCheckInFlight := true;
     log(#info, #timer, "cycle check started", null);
-    await runCycleSweep();
-    lastCycleCheckAt := ?Int.abs(Time.now());
-    await recordMetricsSnapshot();
-    log(#info, #timer, "cycle check complete", null);
-    cycleCheckInFlight := false;
+    try {
+      await runCycleSweep();
+      lastCycleCheckAt := ?Int.abs(Time.now());
+      await recordMetricsSnapshot();
+      log(#info, #timer, "cycle check complete", null);
+    } catch (e) {
+      log(#error, #timer, "cycle check aborted: " # e.message(), null);
+    } finally {
+      cycleCheckInFlight := false;
+    };
   };
 
   // One blackhole batch call: fills `resolved` for every id that answered and
@@ -6143,41 +6158,47 @@ persistent actor class Unicycle(
     if (lpDrainInFlight or groupSwapInFlight or harvestInFlight) return #err("LP operation in flight; retry");
     lpDrainInFlight := true;
     harvestInFlight := true;
-    func release() { lpDrainInFlight := false; harvestInFlight := false };
 
     let icpLedger : ICRC1.Self = actor (Tokens.ledgerCanisterId(#ICP).toText());
-    let balance = try {
-      await icpLedger.icrc1_balance_of({ owner = Principal.fromActor(self); subaccount = null });
-    } catch (e) { release(); return #err("icp ledger unreachable (balance): " # e.message()) };
-    let fee = icpLedgerFee();
-    if (balance < amount + fee + pendingHarvestIcp) {
-      release();
-      return #err(
-        "refund would dip into harvest ICP: balance " # balance.toText() # " < amount + fee " # fee.toText()
-        # " + pendingHarvestIcp " # pendingHarvestIcp.toText() # " (a retry of a refund that already landed can also hit this; check the ledger)"
-      );
-    };
+    // `finally` releases the guards on every exit, a trap included.
     let sent = try {
-      await icpLedger.icrc1_transfer({
-        from_subaccount = null;
-        to = { owner = Principal.fromActor(self); subaccount = ?Subaccount.ofPrincipal(owner) };
-        amount;
-        fee = ?fee;
-        memo = null;
-        created_at_time = ?createdAtTime;
-      });
-    } catch (e) {
-      release();
-      return #err("icp ledger unreachable (transfer): " # e.message() # "; retry with the same createdAtTime");
+      let balance = try {
+        await icpLedger.icrc1_balance_of({ owner = Principal.fromActor(self); subaccount = null });
+      } catch (e) { return #err("icp ledger unreachable (balance): " # e.message()) };
+      let fee = icpLedgerFee();
+      if (balance < amount + fee + pendingHarvestIcp) {
+        return #err(
+          "refund would dip into harvest ICP: balance " # balance.toText() # " < amount + fee " # fee.toText()
+          # " + pendingHarvestIcp " # pendingHarvestIcp.toText() # " (a retry of a refund that already landed can also hit this; check the ledger)"
+        );
+      };
+      try {
+        await icpLedger.icrc1_transfer({
+          from_subaccount = null;
+          to = { owner = Principal.fromActor(self); subaccount = ?Subaccount.ofPrincipal(owner) };
+          amount;
+          fee = ?fee;
+          memo = null;
+          created_at_time = ?createdAtTime;
+        });
+      } catch (e) {
+        return #err("icp ledger unreachable (transfer): " # e.message() # "; retry with the same createdAtTime");
+      };
+    } finally {
+      lpDrainInFlight := false;
+      harvestInFlight := false;
     };
-    release();
     switch (sent) {
       case (#Ok block) {
         refundsSent.add(key, block);
         log(#info, #admin, "adminRefundIcp " # owner.toText() # " " # amount.toText() # " e8s -> block " # block.toText(), ?caller);
         #ok(block);
       };
-      case (#Err(#Duplicate { duplicate_of })) { refundsSent.add(key, duplicate_of); #ok(duplicate_of) };
+      case (#Err(#Duplicate { duplicate_of })) {
+        refundsSent.add(key, duplicate_of);
+        log(#info, #admin, "adminRefundIcp " # owner.toText() # " " # amount.toText() # " e8s -> block " # duplicate_of.toText() # " (already sent; ledger dedup)", ?caller);
+        #ok(duplicate_of);
+      };
       case (#Err err) { #err("refund failed: " # debug_show err) };
     };
   };
