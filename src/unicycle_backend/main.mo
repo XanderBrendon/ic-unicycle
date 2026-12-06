@@ -1050,6 +1050,23 @@ persistent actor class Unicycle(
     };
   };
 
+  // The locks one `runTopUps` run holds: the pairs whose `topUpsInFlight` flag
+  // it set (keyed "owner/canister") and whether it holds `groupSwapInFlight`.
+  // Flags taken and dropped through these helpers keep the record exact, so
+  // `runTopUps` releases only what an aborted run still holds — never a flag
+  // another run has taken since.
+  type FiringLocks = { pairs : Map.Map<Text, (Principal, Principal)>; var saga : Bool };
+
+  func inFlightTake(locks : FiringLocks, owner : Principal, canisterId : Principal) {
+    inFlightAdd(owner, canisterId);
+    locks.pairs.add(owner.toText() # "/" # canisterId.toText(), (owner, canisterId));
+  };
+
+  func inFlightRelease(locks : FiringLocks, owner : Principal, canisterId : Principal) {
+    inFlightRemove(owner, canisterId);
+    ignore locks.pairs.delete(owner.toText() # "/" # canisterId.toText());
+  };
+
   // SNS admin nested-set helpers (US27), copying the inFlight* idiom. Whether a
   // caller may act for a root, and the additive grant `snsGrantAdmin` drives.
   func isSnsAdmin(caller : Principal, root : Principal) : Bool {
@@ -1304,9 +1321,10 @@ persistent actor class Unicycle(
     canisterId : Principal,
     amount : Nat,
     serviceFee : Nat,
+    locks : FiringLocks,
   ) : async Types.DirectTopUpOutcome {
     if (inFlightContains(owner, canisterId)) return #skipped;
-    inFlightAdd(owner, canisterId);
+    inFlightTake(locks, owner, canisterId);
 
     // Fee-affordability gate (decision 2): only deliver when the subaccount
     // also covers the service fee + both ledger fees, so a thin balance can't
@@ -1630,7 +1648,7 @@ persistent actor class Unicycle(
     #recovered;
     #stuck;
   } {
-    try {
+    let failure = try {
       let r = await icpSwapPool().withdrawToSubaccount({
         token = Tokens.ledgerCanisterId(#ICP).toText();
         fee = icpLedgerFee();
@@ -1638,10 +1656,12 @@ persistent actor class Unicycle(
         subaccount = Subaccount.ofPrincipal(owner);
       });
       switch (r) {
-        case (#ok _) { #recovered };
-        case (#err _) { #stuck };
+        case (#ok _) { return #recovered };
+        case (#err e) { Errors.pool(e, "withdrawToSubaccount") };
       };
-    } catch (_) { #stuck };
+    } catch (e) { "swap pool unreachable (withdrawToSubaccount): " # e.message() };
+    log(#error, #swap, "ICP recovery failed for " # owner.toText() # ": " # amount.toText() # " e8s left credited to the backend inside the ICPSwap pool (" # failure # ")", null);
+    #stuck;
   };
 
   // The saga itself. Returns the per-participant resolutions as an
@@ -1817,6 +1837,7 @@ persistent actor class Unicycle(
       });
     } catch (e) {
       // Swap call failed before any TCYCLES landed — recover each survivor's ICP.
+      log(#error, #swap, "group swap failed: pool unreachable (swap): " # e.message() # "; returning ICP to " # deposited.size().toText() # " participant(s)", null);
       for (s in deposited.values()) {
         let recovery = await recoverIcpForParticipant(s.demand.owner, s.deposited);
         let outcome = switch (recovery) {
@@ -1843,6 +1864,7 @@ persistent actor class Unicycle(
     let amountOut = switch (swapOutcome) {
       case (#err e) {
         let msg = Errors.pool(e, "swap");
+        log(#error, #swap, "group swap failed: " # msg # "; returning ICP to " # deposited.size().toText() # " participant(s)", null);
         for (s in deposited.values()) {
           let recovery = await recoverIcpForParticipant(s.demand.owner, s.deposited);
           let outcome = switch (recovery) {
@@ -1901,7 +1923,8 @@ persistent actor class Unicycle(
               };
             };
           };
-          case (#err _) {
+          case (#err e) {
+            log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # share.toText() # " TCYCLES left credited to the backend inside the ICPSwap pool (" # Errors.pool(e, "withdrawToSubaccount") # ")", null);
             {
               icpContribution = s.deposited;
               tcyclesDelivered = 0;
@@ -1909,7 +1932,8 @@ persistent actor class Unicycle(
             };
           };
         };
-      } catch (_) {
+      } catch (e) {
+        log(#error, #swap, "TCYCLES delivery failed for " # s.demand.owner.toText() # ": " # share.toText() # " TCYCLES left credited to the backend inside the ICPSwap pool (swap pool unreachable (withdrawToSubaccount): " # e.message() # ")", null);
         {
           icpContribution = s.deposited;
           tcyclesDelivered = 0;
@@ -2054,11 +2078,48 @@ persistent actor class Unicycle(
     };
   };
 
-  // Orchestrator wired into `performCycleCheck` and `recordCyclesNow`. Pass 1
-  // runs direct withdraws and records each non-`#InsufficientFunds` outcome
-  // immediately. Pass 2, if any `#InsufficientFunds` entries piled up, runs
-  // the group swap and per-participant cycles-ledger retry.
+  // Where a `#stuckInPool` outcome left the funds. Only the mint path parks raw
+  // "cycles" (in the backend's own balance); the swap path's ICP and TCYCLES
+  // stay credited to the backend inside the ICPSwap pool.
+  func stuckNote(stuck : { token : Text; amount : Nat }) : Text {
+    if (stuck.token == "cycles") {
+      "minted " # stuck.amount.toText() # " cycles but the deposit failed (held in the backend's cycle balance)";
+    } else {
+      let amount = if (stuck.token == "ICP") { stuck.amount.toText() # " e8s ICP" } else { stuck.amount.toText() # " " # stuck.token };
+      amount # " left credited to the backend inside the ICPSwap pool";
+    };
+  };
+
+  // Orchestrator wired into `performCycleCheck` and `recordCyclesNow`. Runs
+  // the top-up run (`runTopUpsLocked`) as its own message, so a throw or trap
+  // anywhere in it (a pool reply that fails to decode traps, for one) comes
+  // back here as an error, then releases every lock the run still holds.
+  // Without this an aborted run left its canisters' in-flight flags set, and
+  // they were skipped silently (no top-up, log or history) until the next
+  // upgrade.
   func runTopUps(candidates : [(Principal, Principal, Nat)]) : async () {
+    if (candidates.size() == 0) return;
+    let locks : FiringLocks = { pairs = Map.empty<Text, (Principal, Principal)>(); var saga = false };
+    try {
+      await runTopUpsLocked(candidates, locks);
+    } catch (e) {
+      log(#error, #topUp, "top-up run aborted: " # e.message(), null);
+    } finally {
+      let stranded = locks.pairs.size();
+      for ((owner, canisterId) in locks.pairs.values()) { inFlightRemove(owner, canisterId) };
+      if (locks.saga) { groupSwapInFlight := false };
+      if (stranded > 0 or locks.saga) {
+        log(#warn, #topUp, "released " # stranded.toText() # " in-flight canister flag(s)" # (if (locks.saga) " and the group saga lock" else "") # " left by an aborted top-up run", null);
+      };
+    };
+  };
+
+  // One top-up run. Pass 1 runs direct withdraws and records each
+  // non-`#InsufficientFunds` outcome immediately. Pass 2, if any
+  // `#InsufficientFunds` entries piled up, runs the group swap and
+  // per-participant cycles-ledger retry. Every in-flight flag and the saga
+  // lock go through `locks` (see `runTopUps`).
+  func runTopUpsLocked(candidates : [(Principal, Principal, Nat)], locks : FiringLocks) : async () {
     if (candidates.size() == 0) return;
 
     // Snapshot the fee rate once per invocation so a mid-firing settings edit
@@ -2096,7 +2157,7 @@ persistent actor class Unicycle(
       // affordability gate and the pass-2 deficit size against.
       let serviceFee = computeServiceFee(amount);
       let gatedFee = netFeeFor(owner, serviceFee);
-      switch (await attemptDirectTopUp(owner, canisterId, amount, gatedFee)) {
+      switch (await attemptDirectTopUp(owner, canisterId, amount, gatedFee, locks)) {
         case (#ok blockIndex) {
           // Gate already proved affordability; a failure here is the rare
           // concurrent-withdraw race — record feeError, keep the top-up #ok.
@@ -2104,11 +2165,11 @@ persistent actor class Unicycle(
           // discount, charges only the net, and records `net` as the serviceFee.
           let (chargedFee, rebate, feeErr) = await applyFeeCharge(owner, serviceFee, feeRouting.subaccount, feeRouting.toService);
           recordTopUp(owner, canisterId, amount, #ok blockIndex, null, chargedFee, feeErr, rebate);
-          inFlightRemove(owner, canisterId);
+          inFlightRelease(locks, owner, canisterId);
         };
         case (#fail msg) {
           recordTopUp(owner, canisterId, amount, #err msg, null, 0, null, 0);
-          inFlightRemove(owner, canisterId);
+          inFlightRelease(locks, owner, canisterId);
         };
         case (#skipped) { /* silent — guard fired; next reading retries */ };
         case (#insufficientFunds { balance }) {
@@ -2149,7 +2210,7 @@ persistent actor class Unicycle(
       // let the next sweep's pass 1 take it directly. The pot stays drawn down
       // so the remaining participants size conservatively.
       if (deficit == 0) {
-        inFlightRemove(owner, canisterId);
+        inFlightRelease(locks, owner, canisterId);
       } else {
         swapDemand.add(
           {
@@ -2174,15 +2235,24 @@ persistent actor class Unicycle(
     // a rate-unavailable `#err` (no saga runs).
     let groupDemand = SwapMath.sumDeficits(demandArr);
     let target = SwapMath.overPurchaseTarget(groupDemand, demandArr.size(), tcyclesLedgerFee());
-    let swapInput = await quoteGroupSwap(target);   // { #ok : Nat; #err : Text }
+    // A throw counts as the swap being unavailable (a pool reply that fails to
+    // decode traps inside the quote), so the batch can still mint.
+    let swapInput = try { await quoteGroupSwap(target) } catch (e) {
+      #err("swap pool quote failed: " # e.message());
+    };   // { #ok : Nat; #err : Text }
     let mintRate = await cmcCyclesPerE8s();          // { #ok : Nat; #err : Text }
     let route = SwapMath.chooseRoute(swapInput, mintRate, target);
-    let routeLabel = switch (route) {
-      case (#mint _) { "mint" };
-      case (#swap) { "swap" };
-      case (#none _) { "none (no rate source)" };
+    // Name a failed rate source: a mint forced by a down pool must not read
+    // like a mint chosen on price, nor a swap with no mint fallback behind it
+    // like a normal swap.
+    let (routeLevel, routeLabel) : (LogLevel, Text) = switch (route, swapInput, mintRate) {
+      case (#mint _, #err e, _) { (#warn, "mint (swap unavailable: " # e # ")") };
+      case (#mint _, _, _) { (#info, "mint") };
+      case (#swap, _, #err e) { (#warn, "swap (mint fallback unavailable: " # e # ")") };
+      case (#swap, _, _) { (#info, "swap") };
+      case (#none _, _, _) { (#warn, "none (no rate source)") };
     };
-    log(#info, #swap, "group saga: " # demandArr.size().toText() # " participant(s), route=" # routeLabel, null);
+    log(routeLevel, #swap, "group saga: " # demandArr.size().toText() # " participant(s), route=" # routeLabel, null);
 
     // ---- Pass 2: group swap / mint saga ----
     // Concurrent firings during a running saga silently drop the demand
@@ -2194,11 +2264,13 @@ persistent actor class Unicycle(
     // design, D4); check-and-skip, never wait.
     if (groupSwapInFlight or lpDrainInFlight) {
       for (d in swapDemand.values()) {
-        inFlightRemove(d.owner, d.canisterId);
+        inFlightRelease(locks, d.owner, d.canisterId);
       };
+      log(#warn, #swap, "group saga skipped: " # (if (groupSwapInFlight) "another group saga" else "an LP drain") # " is in flight; " # swapDemand.size().toText() # " participant(s) wait for the next check", null);
       return;
     };
     groupSwapInFlight := true;
+    locks.saga := true;
     // Swap-route participants the saga handed back and that were then minted
     // for — their funding legs record `source = #mint` (see `sourceOf`).
     var mintFallback : [Types.SwapDemand] = [];
@@ -2272,6 +2344,7 @@ persistent actor class Unicycle(
       buf.toArray();
     };
     groupSwapInFlight := false;
+    locks.saga := false;
 
     // Funding source per participant: the batch route, except swap-route
     // participants the saga handed to the mint fallback.
@@ -2293,7 +2366,7 @@ persistent actor class Unicycle(
     // Every demand pair carries Pass 1's per-pair flag set; the in-flight
     // guard the original retry checked was a self-check that would always
     // skip under the new race-free ordering. Each branch ends with
-    // `inFlightRemove` AFTER `recordTopUp` to keep `removeCanister` blocked
+    // `inFlightRelease` AFTER `recordTopUp` to keep `removeCanister` blocked
     // through the entire write window.
     label retryLoop for (demand in demandArr.vals()) {
       let source = sourceOf(demand);
@@ -2352,7 +2425,7 @@ persistent actor class Unicycle(
               null,
               0,
             );
-            inFlightRemove(demand.owner, demand.canisterId);
+            inFlightRelease(locks, demand.owner, demand.canisterId);
             continue retryLoop;
           };
           let retryOutcome : { #ok : Nat; #err : Text } = try {
@@ -2398,7 +2471,7 @@ persistent actor class Unicycle(
             feeErr,
             rebateApplied,
           );
-          inFlightRemove(demand.owner, demand.canisterId);
+          inFlightRelease(locks, demand.owner, demand.canisterId);
         };
         case (#err msg) {
           recordTopUp(
@@ -2418,14 +2491,14 @@ persistent actor class Unicycle(
             null,
             0,
           );
-          inFlightRemove(demand.owner, demand.canisterId);
+          inFlightRelease(locks, demand.owner, demand.canisterId);
         };
         case (#stuckInPool stuck) {
           recordTopUp(
             demand.owner,
             demand.canisterId,
             demand.cycleTopUpAmount,
-            #err("minted " # stuck.amount.toText() # " " # stuck.token # " but the deposit failed (stuck in backend) — " # originalErr),
+            #err(stuckNote(stuck) # " — " # originalErr),
             ?{
               source;
               amountIn = resolution.icpContribution;
@@ -2436,7 +2509,7 @@ persistent actor class Unicycle(
             null,
             0,
           );
-          inFlightRemove(demand.owner, demand.canisterId);
+          inFlightRelease(locks, demand.owner, demand.canisterId);
         };
       };
     };
